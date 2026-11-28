@@ -13,6 +13,9 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 BOX_ARM = 0                    # 解锁（电机供能）
 BOX_ANGLE = 1                  # 自稳角模式
 BOX_HORIZON = 2                # 地平线模式（自稳+rate 混合）
+BOX_AIRMODE = 20               # Airmode 开关通道（固件 4.5.1 fc/rc_modes.h
+                               # BOXAIRMODE，2026-11-28 jsdelivr 镜像核对；
+                               # FLIP=21 互证一致）
 BOX_FLIP_OVER_AFTER_CRASH = 21 # 反乌龟（翻转脱困）
 
 # 解锁油门保护阈值：throttle < 该值才允许解锁（防炸桨；类比 BF min_check）
@@ -41,6 +44,14 @@ HORIZON_TRANSITION = 0.6
 CRASHFLIP_EXPO = 35          # crashflip_expo PG 默认（%）：expo 曲线参数
 CRASHFLIP_STICK_MIN = 0.15   # CRASH_FLIP_STICK_MINF：杆量域死区参数
 CRASHFLIP_IDLE_MIN = 0.02    # 归一化待命阈（固件 CRASH_FLIP_DEADBAND=20 换算）
+
+# Airmode 常量（固件 4.5.1 核对，2026-11-28 jsdelivr 镜像）：
+# 激活油门阈 = rxConfig airModeActivateThreshold 默认 25（%，MSP 线值
+# 1250µs ↔ 归一化 0.25；msp/handlers.py _RX_AIRMODE_US 同源对外报）
+AIRMODE_ACTIVATE_THROTTLE = 0.25
+# 电机怠速下限 = pg/motor.c digitalIdleOffsetValue=550（0.01% 单位 → 5.5%，
+# DShot 数字怠速默认）：airmode 激活时四电机输出映射 [idle, 1]
+AIRMODE_IDLE = 0.055
 
 def eval_boxes(mode_ranges, aux_us) -> frozenset:
     """求值激活的模式集合（纯函数，Betaflight 语义简化版）。
@@ -131,19 +142,48 @@ class PIDController:
         return self.p * error + self._integral + self.d * deriv
 
 # 电机顺序约定：[FL, FR, BL, BR]（前左/前右/后左/后右）
+def _mix_quad_x_raw(throttle: float, yaw_cmd: float, roll_cmd: float,
+                    pitch_cmd: float) -> tuple:
+    """quad-X 原始混控（不钳位）：airmode 路径消费——钳位会丢负向 PID
+    权限，需先经 apply_airmode 平移/去饱和再落 [idle, 1] 域"""
+    return (
+        throttle + pitch_cmd + roll_cmd + yaw_cmd,  # FL
+        throttle + pitch_cmd - roll_cmd - yaw_cmd,  # FR
+        throttle - pitch_cmd + roll_cmd - yaw_cmd,  # BL
+        throttle - pitch_cmd - roll_cmd + yaw_cmd,  # BR
+    )
+
 def mix_quad_x(throttle: float, yaw_cmd: float, roll_cmd: float,
                pitch_cmd: float) -> list:
     """quad-X 混控。cmd 为 PID 输出（杆义：yaw右+ roll右+ pitch抬头+）。
     pitch 抬头 = 前端上翘 → 前电机加力（标定实测：旧版后电机加产生低头，
     pitch 开环增益为负 → 闭环正反馈；test_mixer_pitch_front_motors_up 裁判）。
     roll/yaw 方向由 test_world 闭环测试裁判。"""
-    motors = (
-        throttle + pitch_cmd + roll_cmd + yaw_cmd,  # FL
-        throttle + pitch_cmd - roll_cmd - yaw_cmd,  # FR
-        throttle - pitch_cmd + roll_cmd - yaw_cmd,  # BL
-        throttle - pitch_cmd - roll_cmd + yaw_cmd,  # BR
-    )
-    return [_clamp(m, 0.0, 1.0) for m in motors]
+    return [_clamp(m, 0.0, 1.0) for m in
+            _mix_quad_x_raw(throttle, yaw_cmd, roll_cmd, pitch_cmd)]
+
+def apply_airmode(motors: list, idle: float) -> list:
+    """Airmode 混控调整（固件 4.5.1 flight/mixer.c applyMixerAdjustment +
+    applyMixToMotors 的等价实现，2026-11-28 核对）：入参为未钳位原始电机
+    值（throttle+PID 分量），出钳入 [idle, 1] 域。三步：
+      1. 去饱和（固件 motorMixNormalizationFactor）：span>1 时以中点等比
+         缩到带宽 1——差动（PID 权限）按比例保住，不削顶；
+      2. 油门等效钳位（固件 throttle ∈ [-minMix, 1-maxMix] 的平移等价）：
+         min<0 整体上移（零油门仍留负向权限）、max>1 整体下移（防削顶
+         丢差动），平移保差动；
+      3. 域映射（固件 motorOutput = motorOutputMin + range×normalized，
+         motorOutputMin=怠速）：[0,1] → [idle,1]，怠速下限兜底。
+    未激活路径不经本函数（钳 [0,1] 一期行为不变）。"""
+    mn, mx = min(motors), max(motors)
+    span = mx - mn
+    if span > 1.0:
+        mid = (mx + mn) / 2.0
+        s = 1.0 / span
+        motors = [mid + (m - mid) * s for m in motors]
+        mn, mx = mid - 0.5, mid + 0.5
+    shift = -mn if mn < 0.0 else (1.0 - mx if mx > 1.0 else 0.0)
+    return [_clamp(idle + (m + shift) * (1.0 - idle), 0.0, 1.0)
+            for m in motors]
 
 def _crashflip_expo(a: float, factor: float) -> float:
     """反乌龟杆量 expo 曲线（固件逐轴公式）：factor·a + a³·(1−factor)"""
@@ -244,6 +284,10 @@ class FlightController:
         self.armed = False
         self.arm_denied_once = False
         self._flip_over_latched = False
+        # Airmode 激活锁存（core.c L746-790 updateAirmodeState）：重建即清
+        # （换预设/参数页保存 disarm 语义；MSP 写参路径 restore_after_rebuild
+        # 随 armed/flip 一并回写——真机写参不退出 airmode）
+        self._airmode_latched = False
         # ARM_SWITCH 粘性禁飞位（core.c updateArmingStatus L415-423）：解锁被拒
         # 且 ARM 保持 ON → 置位；撤 ARM 才清除（油门收回不解锁，须重新上锁再解锁）
         self._arm_switch_latched = False
@@ -306,6 +350,20 @@ class FlightController:
             else:
                 self.armed = False    # 撤 ARM → 立即加锁
                 self._arm_switch_latched = False   # 同步清 ARM_SWITCH 禁飞位
+            # Airmode 状态机（core.c L781-787 updateAirmodeState，固件逐行
+            # 等价）：enabled = FEATURE_AIRMODE（virtual.airmode 永久开）或
+            # BOXAIRMODE 开关激活（rc_modes.c L178）；enabled ∧ armed ∧ 油门
+            # ≥ 阈值 → 置位锁存（真机：解锁后抬一次油门 airmode 才接管，
+            # 油门收回不清）；enabled 撤销（box 关）或加锁 → 清零（feature
+            # 恒开时唯一清除路径 = 加锁）。阈值 25% 对外经 MSP RX_CONFIG
+            # airModeActivateThreshold=25 同源报出
+            airmode_enabled = (self._params.virtual.airmode
+                               or BOX_AIRMODE in boxes)
+            if airmode_enabled and self.armed:
+                if ch.throttle >= AIRMODE_ACTIVATE_THROTTLE:
+                    self._airmode_latched = True
+            else:
+                self._airmode_latched = False
             if not self.armed:
                 # 加锁期每帧重置（幂等）：解锁瞬间 = 干净初态——三轴 PID 积分/D
                 # 状态清零 + TPA 油门记忆回悬停初值 + 反乌龟解锁锁存清零
@@ -314,6 +372,7 @@ class FlightController:
                     pid.reset()
                 self._tpa_throttle = TPA_THROTTLE_INIT
                 self._flip_over_latched = False
+                self._airmode_latched = False
                 self._last_motors = [0.0] * 4   # 加锁=零负载（电池空载回弹）
                 return [0.0, 0.0, 0.0, 0.0]
         rt = self._tune.rate_type
@@ -370,7 +429,16 @@ class FlightController:
         outs = (self._pid["roll"].update(targets[0], gyro_dps[0], dt) * f,
                 self._pid["pitch"].update(targets[1], gyro_dps[1], dt) * f,
                 self._pid["yaw"].update(targets[2], gyro_dps[2], dt) * f)
-        motors = mix_quad_x(ch.throttle, outs[2], outs[0], outs[1])
+        # Airmode 激活（锁存态）：原始混控（不钳位）→ apply_airmode 平移/
+        # 去饱和落 [idle, 1]（零油门保负向 PID 权限 + 怠速下限）；未激活
+        # 走钳位路径（一期行为不变）。反乌龟接管在上方提前 return（固件
+        # mixTable 同序：flip 分支先于 mixer adjustment）
+        if self._airmode_latched:
+            motors = apply_airmode(
+                _mix_quad_x_raw(ch.throttle, outs[2], outs[0], outs[1]),
+                AIRMODE_IDLE)
+        else:
+            motors = mix_quad_x(ch.throttle, outs[2], outs[0], outs[1])
         self._tpa_throttle = sum(motors) / len(motors)
         self._last_motors = motors          # 电池负载缓存（真实电池模拟）
         return motors
@@ -378,10 +446,12 @@ class FlightController:
     def disarm(self) -> None:
         """外部强制加锁（Esc 重置位置联动，Task 14）：armed=False + 三轴 PID
         reset + TPA 油门记忆回悬停初值 + 反乌龟解锁锁存清零（Task 54，core.c
-        L474 加锁沿清 flipOverAfterCrashActive）——清理集与 update() 加锁帧
-        等价（等价全新飞控），但由外部事件即时触发而非等待下一帧"""
+        L474 加锁沿清 flipOverAfterCrashActive）+ airmode 锁存清零（core.c
+        updateAirmodeState 加锁即清）——清理集与 update() 加锁帧等价（等价
+        全新飞控），但由外部事件即时触发而非等待下一帧"""
         self.armed = False
         self._flip_over_latched = False
+        self._airmode_latched = False
         for pid in self._pid.values():
             pid.reset()
         self._tpa_throttle = TPA_THROTTLE_INIT
@@ -418,14 +488,23 @@ class FlightController:
         架次统计例外门控与 OSD FLIP_ARROW 同源消费（Task 54）"""
         return self._flip_over_latched
 
-    def restore_after_rebuild(self, armed: bool,
-                              flip_over_latched: bool) -> None:
-        """set_params 重建后恢复解锁态与反乌龟解锁锁存（MSP 写参数路径
-        专用，flight.py 消费——封装跨模块写边界）：真机写参数不 disarm、
-        固件 flipOverAfterCrashActive 保持（无 tryArm 重估）。非 MSP 路径
-        （换预设/参数页保存 → 新 fc 实例或保持回锁定态）不适用本方法"""
+    @property
+    def airmode_latched(self) -> bool:
+        """本解锁架次的 airmode 激活锁存（只读；core.c airmodeIsActivated
+        同构——enabled∧armed∧油门过阈值置位，box 撤销/加锁清零，feature
+        恒开时唯一清除 = 加锁）。MSP 重建回写与后续 OSD 徽标同源消费"""
+        return self._airmode_latched
+
+    def restore_after_rebuild(self, armed: bool, flip_over_latched: bool,
+                              airmode_latched: bool = False) -> None:
+        """set_params 重建后恢复解锁态、反乌龟解锁锁存与 airmode 锁存（MSP
+        写参数路径专用，flight.py 消费——封装跨模块写边界）：真机写参数不
+        disarm、固件 flipOverAfterCrashActive/airmodeIsActivated 保持（无
+        重估）。非 MSP 路径（换预设/参数页保存 → 新 fc 实例或保持回锁定态）
+        不适用本方法"""
         self.armed = armed
         self._flip_over_latched = flip_over_latched
+        self._airmode_latched = airmode_latched
 
     def motor_thrusts(self, motors: list) -> list:
         """单电机最大推力 = 推重比(参考电压下)×重量/4 × (V/REF_VOLTAGE)²；实际 = T_max×motor²。

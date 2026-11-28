@@ -120,6 +120,12 @@ class VirtualFCParams:
     # （flight.py _track_flight_stats）。持久化走预设保存既有机制。
     # additive 字段：旧预设缺键补默认 0，不升 schema
     total_flights: int = 0
+    # Airmode 永久启用（FEATURE_AIRMODE 镜像，MSP_SET_FEATURE_CONFIG 写入）：
+    # True = 恒开（真机 Features 页 airmode）；False = 由 BOXAIRMODE(20)
+    # 开关通道控制（地面站 Modes 页配区间）。物理消费见 drone.py（锁存语义
+    # core.c updateAirmodeState）。additive 字段：旧预设缺键补默认 False
+    # （不升 schema，cells_auto/rtc_unix_s 先例）
+    airmode: bool = False
 
 def detect_cell_count(voltage_v: float) -> int:
     """按电池总电压自动识别电芯节数：int(V/4.30)+1 钳 [1,8]。

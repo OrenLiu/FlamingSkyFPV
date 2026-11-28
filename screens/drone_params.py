@@ -5,6 +5,7 @@ snapshot_tune/sync_tune_to_ui 转入 virtual 域由地面站调整，转换语�
 单测覆盖）。保存一律落预设文件（save_preset），一期 store.save("drone")
 路径已退役。用户裁定（一期沿用）：PID 与 rate 三轴独立 + 全参数数值输入框
 （量级跨度大，滑条精度不足）。"""
+import dataclasses
 import logging
 
 import imgui
@@ -107,17 +108,18 @@ def _clone_params(src: DroneParams) -> DroneParams:
     p.__dict__.update(src.__dict__)
     p.pid = {k: PIDGains(**vars(g)) for k, g in src.pid.items()}
     p.rate = {k: RateParams(**vars(r)) for k, r in src.rate.items()}
-    # virtual 段深拷贝：tune 逐轴 dataclass 重建（同上手法）；mode_ranges
-    # 浅拷贝（条目按不可变约定使用）；osd 两字典浅拷贝（值为坐标/开关）
+    # virtual 段深拷贝：tune 逐轴 dataclass 重建（同上手法）；其余字段经
+    # dataclasses.replace 整体携带（mode_ranges 浅拷贝——条目按不可变约定
+    # 使用；osd 两字典浅拷贝——值为坐标/开关）。replace 根治手工字段清单
+    # 漂移：此前 rtc_unix_s/rtc_recv_unix/total_flights 被清单静默丢弃
+    # （参数页编辑保存清掉飞行次数/RTC），新字段默认自带
     vir = src.virtual
     t = TuneParams(**vars(vir.tune))
     t.rate = {k: RateParams(**vars(r)) for k, r in vir.tune.rate.items()}
     t.pid = {k: PIDGains(**vars(g)) for k, g in vir.tune.pid.items()}
-    p.virtual = VirtualFCParams(tune=t, mode_ranges=list(vir.mode_ranges),
-                                osd_layout=dict(vir.osd_layout),
-                                osd_enabled=dict(vir.osd_enabled),
-                                craft_name=vir.craft_name, cells=vir.cells,
-                                cells_auto=vir.cells_auto)
+    p.virtual = dataclasses.replace(
+        vir, tune=t, mode_ranges=list(vir.mode_ranges),
+        osd_layout=dict(vir.osd_layout), osd_enabled=dict(vir.osd_enabled))
     return p
 
 class DroneParamsScreen(Screen):

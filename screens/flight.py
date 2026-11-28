@@ -482,8 +482,9 @@ class FlightScreen(Screen):
             if self.app.msp_params_dirty:
                 was_armed = self._fc.armed
                 was_flip = self._fc.flip_over_latched
+                was_air = self._fc.airmode_latched
                 self._fc.set_params(self.app.drone_params)
-                self._fc.restore_after_rebuild(was_armed, was_flip)
+                self._fc.restore_after_rebuild(was_armed, was_flip, was_air)
                 self.app.msp_params_dirty = False
             # 虚拟飞控接线（Task 14）：aux [-1,1] → µs（1500 中位 ±500）、
             # mode_ranges 求值激活 box 集（帧级 ZOH，同帧多 tick 间不重估；
