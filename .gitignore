@@ -6,6 +6,8 @@ todo.md
 scene/*
 config/
 imgui.ini
+barrier/checkpoint/*
+barrier/models/*
 
 # 环境文件
 .venv/
