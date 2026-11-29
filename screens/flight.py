@@ -16,7 +16,8 @@ from physics.world import (FlightWorld, bullet_to_render, compose_camera_quat,
                            SIM_TICK)
 from track_loader import (list_tracks, apply_texture_replacement,
                           pos_render_to_bullet, quat_render_to_bullet)
-from race import RaceState
+from race import (RaceState, project_marker, signed_dist,
+                  BEEP_FREQ, FINAL_BEEP_FREQ)
 from audio import BeepPlayer
 from cover_cache import (cover_uv_crop, load_cover_texture, free_cover_texture,
                          COVER_BOX_W, COVER_BOX_H)
@@ -618,8 +619,10 @@ class FlightScreen(Screen):
             self._boxes = boxes
         # 固定 tick 循环（帧率解耦核心）：fc.update + world.step 恒按 SIM_TICK
         # 节拍推进 n 次，帧 dt 不再进入闭环——设置页帧率只改渲染节拍。
-        # 60fps 设置下每帧恰 1 tick，手感与原 60fps 路径一致
-        for _ in range(n):
+        # 60fps 设置下每帧恰 1 tick，手感与原 60fps 路径一致。
+        # base_t = 本帧首个 tick 的前一拍仿真时刻（喂竞速时间线的基准）
+        base_t = self._flight_time_s - n * SIM_TICK
+        for i in range(n):
             if self.app.drone_params.virtual_fc:
                 # 杆义姿态角按 tick 重读（bullet 现值，自稳外环/反乌龟消费）；
                 # aux/boxes 为帧级 ZOH（上方帧级求值，同帧多 tick 间不重估）
@@ -640,6 +643,13 @@ class FlightScreen(Screen):
             self._world.set_prop_reverse(
                 self._fc.flip_over_latched and self._fc.armed)
             self._world.step(self._fc.motor_thrusts(motors), SIM_TICK)
+            # 竞速逐 tick 喂给（设计 §4.2）：穿门判定与发令时间线走仿真时钟
+            # （Esc 暂停即暂停比赛——_paused 直接跳过 update）；sim_time 为
+            # 该 tick 结束时刻（与 _flight_time_s 累计口径一致）
+            if self._race is not None:
+                for ev in self._race.update(
+                        self._world.pos, base_t + (i + 1) * SIM_TICK):
+                    self._on_race_event(ev)
             # 取证记录（FLIGHT_REC=1）：每 tick 位姿/速度/角速度/杆量
             if self._rec is not None:
                 q = self._world.quat
@@ -671,6 +681,9 @@ class FlightScreen(Screen):
         soup3D.camera.goto(px, py, pz)
         soup3D.camera.turn_quat(cam)
         soup3D.camera.update()
+        # 相机位姿缓存（竞速 marker 投影用）：与画面同一插值位姿
+        self._cam_pos = (px, py, pz)
+        self._cam_quat = cam
         self._ch = ch   # HUD 用
 
     def render_scene(self):
@@ -721,6 +734,8 @@ class FlightScreen(Screen):
             self._render_osd()
         else:
             self._render_hud()
+        if self._race is not None:
+            self._render_race_ui()
         self._render_esc_menu()
 
     def _render_osd(self):
@@ -786,6 +801,138 @@ class FlightScreen(Screen):
         imgui.end()
         imgui.pop_style_color(1)
 
+    # ---- 竞速比赛接线（三期） ----
+    def _start_race(self):
+        """开始比赛/再赛一次：回起飞点重置 + 进入发令（设计 §4.2）。
+        位置重置联动加锁与换新电池（与 Esc 菜单「重置位置」同语义）"""
+        self._race.start(self._flight_time_s)
+        self._world.reset(self._track.takeoff_pos_b,
+                          _glm_to_bullet_quat(self._track.takeoff_quat_b))
+        self._fc.disarm()
+        br = getattr(self._fc, "battery_reset", None)
+        if br is not None:
+            br()
+
+    def _on_race_event(self, ev):
+        """RaceState 事件消费：beep 播声，其余事件状态机已自持（HUD 读态）"""
+        if ev["type"] == "beep":
+            if self._beeps is not None:
+                self._beeps.play(FINAL_BEEP_FREQ if ev["final"] else BEEP_FREQ)
+        elif ev["type"] == "dq":
+            log.info("race dq: %s", ev["reason"])
+
+    def _render_race_ui(self):
+        """竞速 UI：idle 开始按钮 / countdown 提示 / racing 信息条+marker /
+        finished 成绩面板 / dq 判罚面板"""
+        r = self._race
+        io = imgui.get_io()
+        if r.state == "idle":
+            imgui.set_next_window_position(
+                (io.display_size.x - u(220)) / 2, io.display_size.y - u(120))
+            imgui.begin("##race_start", flags=imgui.WINDOW_NO_TITLE_BAR |
+                        imgui.WINDOW_ALWAYS_AUTO_RESIZE |
+                        imgui.WINDOW_NO_BACKGROUND)
+            if imgui.button("开始比赛", u(220), u(52)):
+                self._start_race()
+            imgui.end()
+        elif r.state == "countdown":
+            imgui.set_next_window_position(
+                (io.display_size.x - u(240)) / 2, u(80))
+            imgui.begin("##race_count", flags=imgui.WINDOW_NO_TITLE_BAR |
+                        imgui.WINDOW_ALWAYS_AUTO_RESIZE |
+                        imgui.WINDOW_NO_BACKGROUND)
+            imgui.text("发令中……请保持在起飞点")
+            imgui.end()
+        elif r.state == "racing":
+            imgui.set_next_window_position(
+                (io.display_size.x - u(420)) / 2, u(80))
+            imgui.begin("##race_info", flags=imgui.WINDOW_NO_TITLE_BAR |
+                        imgui.WINDOW_ALWAYS_AUTO_RESIZE |
+                        imgui.WINDOW_NO_BACKGROUND)
+            cur, total = r.gate_progress
+            lap_t = r.lap_elapsed(self._flight_time_s) or 0.0
+            imgui.text(f"圈 {r.lap}/{r.laps}   "
+                       f"本圈 {lap_t:6.2f} s   下一门 {cur}/{total}")
+            imgui.end()
+            self._render_marker()
+        elif r.state == "finished":
+            imgui.set_next_window_position(
+                (io.display_size.x - u(320)) / 2, u(120))
+            imgui.begin("比赛成绩", flags=imgui.WINDOW_NO_COLLAPSE |
+                        imgui.WINDOW_ALWAYS_AUTO_RESIZE)
+            imgui.text(f"总时间  {r.total_time:.2f} s")
+            imgui.separator()
+            for i, lt in enumerate(r.lap_times, 1):
+                imgui.text(f"第 {i} 圈  {lt:.2f} s")
+            imgui.separator()
+            if imgui.button("再赛一次", u(200), u(44)):
+                self._start_race()
+            imgui.same_line()
+            if imgui.button("返回", u(200), u(44)):
+                self._back()
+            imgui.end()
+        elif r.state == "dq":
+            imgui.set_next_window_position(
+                (io.display_size.x - u(320)) / 2, u(120))
+            imgui.begin("##race_dq", flags=imgui.WINDOW_NO_COLLAPSE |
+                        imgui.WINDOW_ALWAYS_AUTO_RESIZE)
+            imgui.text("取消资格：抢跑")
+            imgui.separator()
+            if imgui.button("再赛一次", u(200), u(44)):
+                self._start_race()
+            imgui.same_line()
+            if imgui.button("返回", u(200), u(44)):
+                self._back()
+            imgui.end()
+
+    def _render_marker(self):
+        """下一检查点标注：方向正确（机体在 −Z 侧）绿圈；方向反了红叉；
+        视锥外/机后不画（设计 §4.6）。叠加层用背景 draw list（OSD 之上）"""
+        idx = self._race.next_gate
+        if idx is None or self._cam_pos is None or self._track is None:
+            return
+        geom = self._track.checkpoints[idx]
+        d = signed_dist(self._world.pos, geom.origin_b, geom.normal_b)
+        io = imgui.get_io()
+        rect = getattr(self.app, "_scale_rect", None) or \
+            (0.0, 0.0, io.display_size.x, io.display_size.y)
+        fov = getattr(soup3D, "proj_fov", 60.0)
+        xy = project_marker(geom.center_r, self._cam_pos, self._cam_quat,
+                            fov, rect)
+        if xy is None:
+            return
+        dl = imgui.get_background_draw_list()
+        x, y = xy
+        if d < 0.0:
+            dl.add_circle(x, y, u(30),
+                          imgui.get_color_u32_rgba(0.2, 1.0, 0.3, 0.95),
+                          24, u(4))
+        else:
+            col = imgui.get_color_u32_rgba(1.0, 0.25, 0.2, 0.95)
+            r_ = u(20)
+            dl.add_line(x - r_, y - r_, x + r_, y + r_, col, u(5))
+            dl.add_line(x - r_, y + r_, x + r_, y - r_, col, u(5))
+
+    def _reset_position(self):
+        """Esc「重置位置」本体（按钮与单测共用）：竞速模式回赛道起飞点并把
+        比赛重建为 idle（自由飞行语义——重置后可重新「开始比赛」，四参打包
+        同 _load_track）；花式保持 scene.spawn 原样。联动加锁与换新电池"""
+        if self._mode == "race" and self._track is not None:
+            t = self._track
+            self._world.reset(t.takeoff_pos_b,
+                              _glm_to_bullet_quat(t.takeoff_quat_b))
+            self._race = RaceState(
+                [(c.origin_b, c.normal_b, c.verts_b) for c in t.checkpoints],
+                self._laps_input, t.start_is_end, t.takeoff_pos_b)
+        else:
+            self._world.reset(self._scene.spawn)
+        if self._rec is not None:
+            self._rec.write(json.dumps({"event": "reset"}) + "\n")
+        self._fc.disarm()   # 位置重置联动加锁（Task 14）：重置后须重新解锁
+        br = getattr(self._fc, "battery_reset", None)
+        if br is not None:
+            br()            # 重置位置=换新电池（真实电池模拟满电恢复）
+
     def _render_esc_menu(self):
         if not self._esc_open:
             return
@@ -795,13 +942,7 @@ class FlightScreen(Screen):
                 self._esc_open = False; self._paused = False
                 imgui.close_current_popup()
             if imgui.button("重置位置", u(220), u(44)):
-                self._world.reset(self._scene.spawn)
-                if self._rec is not None:
-                    self._rec.write(json.dumps({"event": "reset"}) + "\n")
-                self._fc.disarm()   # 位置重置联动加锁（Task 14）：重置后须重新解锁
-                br = getattr(self._fc, "battery_reset", None)
-                if br is not None:
-                    br()            # 重置位置=换新电池（真实电池模拟满电恢复）
+                self._reset_position()
                 self._esc_open = False; self._paused = False
                 imgui.close_current_popup()
             if imgui.button("返回主菜单", u(220), u(44)):
