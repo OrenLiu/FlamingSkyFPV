@@ -57,6 +57,9 @@ class FlightScreen(Screen):
     # 网格卡片布局：卡片宽/封面高复用 cover_cache.COVER_BOX_W/H，只留两个
     CARD_NAME_H = 36     # 卡片标题条高（含文字垂直居中）
     CARD_GAP = 16        # 卡片间距
+    MODE_BTN_W = 200     # 模式按钮（方形，用户 2026-11-29 改定）
+    MODE_BTN_H = 56
+    DQ_BAR_SECS = 4.0    # 判罚红条显示时长（仿真秒，到时自动复位 idle）
     # OSD（设计 §9 / Task 28→39）：字体资产与图集 UV 参数。屏上格尺寸不再
     # 固定 12×18（高分辨率窗口下只占左上角一小块），改 _glyph_cell 按窗口
     # 自适应铺满；12×18 仅作图集内字形 UV 步进基准（图集 16×16 格平铺）
@@ -66,7 +69,7 @@ class FlightScreen(Screen):
     # 内部子状态：选场景（竞速续选赛道/圈数）→ 加载 → 飞行
     def enter(self, app):
         self.app = app
-        self.stage = "select"       # select | track_select | laps | loading | flying
+        self.stage = "select"       # select（花式选场景/竞速赛道浏览器）| loading | flying
         self.error = ""
         self._covers = {}           # 场景目录 → (tex_id, w, h) | None（含失败缓存）
         self._scene = None          # SceneInfo
@@ -114,6 +117,8 @@ class FlightScreen(Screen):
         self._barriers = []           # 障碍物 soup3D.Model（render_scene 直渲）
         self._race = None             # RaceState（Task 8 接线）
         self._beeps = None            # BeepPlayer（_load_track 懒建）
+        self._dq_t0 = None            # 判罚红条起始仿真时刻（None=无判罚）
+        self._dq_reason = ""          # 判罚文案（红条中央文本）
         self._cam_pos = None          # 本帧相机位姿（marker 投影用，Task 8）
         self._cam_quat = None
         # OSD 图集（Task 28）：脏标记在帧边界（update 顶部，imgui 帧外）烘焙——
@@ -173,74 +178,142 @@ class FlightScreen(Screen):
         imgui.set_next_window_position(0, 0)
         imgui.set_next_window_size(*io.display_size)
         imgui.begin("##select", flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_BACKGROUND)
-        imgui.text("开始飞行——选择场景")
-        if imgui.radio_button("花式飞行", self._mode == "freestyle"):
-            self._mode = "freestyle"
-        imgui.same_line()
-        if imgui.radio_button("竞速赛道", self._mode == "race"):
-            self._mode = "race"
+        # 模式切换：两个方形按钮，当前模式高亮（用户 2026-11-29 改定，
+        # 替代原 radio 勾选）；竞速模式页面体切换为赛道浏览器布局
+        self._mode_buttons()
         imgui.separator()
-        # 网格卡片：封面缩略图 + 名称按钮，按窗口宽度自动折行
-        valid = [s for s in self.app.scenes if s.valid]
-        avail = imgui.get_content_region_available_width()
-        cols = max(1, int((avail + u(self.CARD_GAP)) // (u(COVER_BOX_W) + u(self.CARD_GAP))))
-        for i, s in enumerate(valid):
-            self._scene_card(s)
-            if (i + 1) % cols and i + 1 < len(valid):
-                imgui.same_line()
-        # 无效场景保留文字行
-        for s in self.app.scenes:
-            if not s.valid:
-                imgui.text(f"{s.name}（无效：{s.error}）已跳过")
+        if self._mode == "race":
+            self._render_race_browser()
+        else:
+            imgui.text("开始飞行——选择场景")
+            # 网格卡片：封面缩略图 + 名称按钮，按窗口宽度自动折行
+            valid = [s for s in self.app.scenes if s.valid]
+            avail = imgui.get_content_region_available_width()
+            cols = max(1, int((avail + u(self.CARD_GAP))
+                              // (u(COVER_BOX_W) + u(self.CARD_GAP))))
+            for i, s in enumerate(valid):
+                self._scene_card(s)
+                if (i + 1) % cols and i + 1 < len(valid):
+                    imgui.same_line()
+            # 无效场景保留文字行
+            for s in self.app.scenes:
+                if not s.valid:
+                    imgui.text(f"{s.name}（无效：{s.error}）已跳过")
         imgui.separator()
         if imgui.button("返回主菜单", u(200), u(40)):
             self._back()
         imgui.end()
 
-    def render_track_select(self):
-        """竞速：列出当前场景下的赛道（valid 按钮进圈数页；invalid 文字行）"""
-        io = imgui.get_io()
-        imgui.set_next_window_position(0, 0)
-        imgui.set_next_window_size(*io.display_size)
-        imgui.begin("##track_select", flags=imgui.WINDOW_NO_TITLE_BAR |
-                    imgui.WINDOW_NO_BACKGROUND)
-        imgui.text(f"竞速赛道——{self._scene.name}")
-        imgui.separator()
-        valid = [t for t in self._tracks if t.valid]
-        for t in valid:
-            if imgui.button(f"{t.name}##trk_{t.dir.name}", u(320), u(44)):
-                self._track = t
-                self.stage = "laps"
-        if not valid:
-            imgui.text("该场景下没有可用赛道")
-        for t in self._tracks:
-            if not t.valid:
-                imgui.text(f"{t.name}（无效：{t.error}）")
-        imgui.separator()
-        if imgui.button("返回", u(200), u(40)):
-            self.stage = "select"
-        imgui.end()
+    def _mode_buttons(self):
+        """模式按钮（方形、高亮当前）：切到竞速时枚举全部赛道（浏览器页
+        不分场景——赛道文件自带 scene 字段，信息面板展示所属场景）"""
+        for i, (mode, label) in enumerate(
+                (("freestyle", "花式飞行"), ("race", "竞速赛道"))):
+            active = self._mode == mode
+            # 高亮=亮底实色；未选=暗底半透明（方形等宽并排）
+            imgui.push_style_color(
+                imgui.COLOR_BUTTON,
+                0.28, 0.55, 0.95, 1.0 if active else 0.25)
+            clicked = imgui.button(label, u(self.MODE_BTN_W), u(self.MODE_BTN_H))
+            imgui.pop_style_color(1)
+            if clicked and not active:
+                self._mode = mode
+                if mode == "race":
+                    self._tracks = list_tracks()
+                    self._select_default_track()
+            if i == 0:
+                imgui.same_line()
 
-    def render_laps(self):
-        """竞速：圈数设置（默认 3，1~99）→ 开始加载"""
+    def _select_default_track(self):
+        """赛道默认选中（纯逻辑可单测）：无可选→None；当前选中失效→第一条"""
+        valid = [t for t in self._tracks if t.valid]
+        if not valid:
+            self._track = None
+        elif self._track not in valid:
+            self._track = valid[0]
+
+    def _scene_of_track(self, t):
+        """赛道 → 所属场景 SceneInfo（按目录名匹配 app.scenes 扫描结果）"""
+        for s in self.app.scenes:
+            if s.dir is not None and s.dir.name == t.scene:
+                return s
+        return None
+
+    def _render_race_browser(self):
+        """竞速模式选择页（用户 2026-11-29 改定布局）：右侧全部赛道列表
+        （点击选中），左侧选定赛道信息——场景封面、赛道名、场景名、
+        检查点数量、圈数调整、开始飞行按钮"""
+        self._select_default_track()
         io = imgui.get_io()
-        imgui.set_next_window_position(0, 0)
-        imgui.set_next_window_size(*io.display_size)
-        imgui.begin("##laps", flags=imgui.WINDOW_NO_TITLE_BAR |
-                    imgui.WINDOW_NO_BACKGROUND)
-        imgui.text(f"赛道：{self._track.name}")
+        valid = [t for t in self._tracks if t.valid]
+        if not valid:
+            imgui.text("track/ 目录下没有可用赛道")
+            for t in self._tracks:
+                if not t.valid:
+                    imgui.text(f"{t.name}（无效：{t.error}）")
+            return
+        avail_w = imgui.get_content_region_available_width()
+        avail_h = max(u(240), io.display_size.y - u(240))
+        list_w = u(320)
+        info_w = avail_w - list_w - u(self.CARD_GAP)
+        # ---- 左：选定赛道信息面板 ----
+        imgui.begin_child("##track_info", info_w, avail_h, border=True)
+        t = self._track
+        imgui.text(t.name)
         imgui.separator()
+        # 场景封面（借 cover_cache 纹理；dummy 占位后 draw list 直绘）
+        scene = self._scene_of_track(t)
+        p0 = imgui.get_cursor_screen_pos()
+        imgui.dummy(u(COVER_BOX_W), u(COVER_BOX_H))
+        dl = imgui.get_window_draw_list()
+        cover = self._get_cover(scene) if scene is not None else None
+        if cover:
+            tid, w, h = cover
+            uv = cover_uv_crop(w, h, u(COVER_BOX_W), u(COVER_BOX_H))
+            dl.add_image(tid, (p0.x, p0.y),
+                         (p0.x + u(COVER_BOX_W), p0.y + u(COVER_BOX_H)),
+                         uv[:2], uv[2:])
+        else:
+            dl.add_rect_filled(p0.x, p0.y, p0.x + u(COVER_BOX_W),
+                               p0.y + u(COVER_BOX_H),
+                               imgui.get_color_u32_rgba(0.16, 0.16, 0.18, 1.0))
+            self._draw_centered_text(dl, p0.x, p0.y, u(COVER_BOX_W),
+                                     u(COVER_BOX_H),
+                                     imgui.get_color_u32_rgba(0.55, 0.55, 0.58, 1.0),
+                                     "无封面")
+        imgui.spacing()
+        imgui.text(f"场景：{scene.name if scene is not None else t.scene}")
+        imgui.text(f"检查点：{len(t.checkpoints)} 个")
+        imgui.text(f"障碍物：{len(t.models)} 个")
+        imgui.spacing()
         imgui.set_next_item_width(u(160))
-        changed, v = imgui.input_int("圈数", self._laps_input)
+        changed, v = imgui.input_int("飞行圈数", self._laps_input)
         if changed:
             self._laps_input = max(1, min(99, v))
-        imgui.separator()
-        if imgui.button("开始", u(200), u(44)):
-            self.stage = "loading"
+        imgui.spacing()
+        can_start = scene is not None and scene.valid
+        if can_start:
+            if imgui.button("开始飞行", u(220), u(52)):
+                self._scene = scene
+                self.stage = "loading"
+        else:
+            imgui.text_disabled("所属场景不可用，无法开始")
+        imgui.end_child()
         imgui.same_line()
-        if imgui.button("返回", u(200), u(44)):
-            self.stage = "track_select"
-        imgui.end()
+        # ---- 右：赛道列表 ----
+        imgui.begin_child("##track_list", list_w, avail_h, border=True)
+        for t in valid:
+            sel = t is self._track
+            imgui.push_style_color(
+                imgui.COLOR_BUTTON,
+                0.28, 0.55, 0.95, 1.0 if sel else 0.25)
+            if imgui.button(f"{t.name}##trk_{t.dir.name}", -1, u(44)):
+                self._track = t
+            imgui.pop_style_color(1)
+        for t in self._tracks:
+            if not t.valid:
+                imgui.text_disabled(f"{t.name}（无效：{t.error}）")
+        imgui.end_child()
 
     def _scene_card(self, s):
         # 单卡片：invisible_button 承接整卡点击/悬停，draw list 直绘封面与标题
@@ -271,12 +344,9 @@ class FlightScreen(Screen):
                                  u(self.CARD_NAME_H), col_text, s.name)
         dl.add_rect(p.x, p.y, e.x, e.y, col_border)
         if clicked:
+            # 卡片仅在花式模式渲染（竞速走赛道浏览器页），点击即加载
             self._scene = s
-            if self._mode == "race":
-                self._tracks = list_tracks(scene=s.dir.name)
-                self.stage = "track_select"
-            else:
-                self.stage = "loading"
+            self.stage = "loading"
 
     @staticmethod
     def _draw_centered_text(dl, x, y, w, h, col, text):
@@ -362,9 +432,7 @@ class FlightScreen(Screen):
         self._barriers = barriers
         self._world.reset(t.takeoff_pos_b,
                           _glm_to_bullet_quat(t.takeoff_quat_b))
-        self._race = RaceState(
-            [(c.origin_b, c.normal_b, c.verts_b) for c in t.checkpoints],
-            self._laps_input, t.start_is_end, t.takeoff_pos_b)
+        self._race = self._build_race_state()
         self._beeps = BeepPlayer()
         log.info("track loaded: %s (%d barriers, %d checkpoints, %d laps)",
                  t.name, len(t.models), len(t.checkpoints), self._laps_input)
@@ -684,6 +752,8 @@ class FlightScreen(Screen):
         # 相机位姿缓存（竞速 marker 投影用）：与画面同一插值位姿
         self._cam_pos = (px, py, pz)
         self._cam_quat = cam
+        # 判罚红条到时自动复位（用户改定；帧尾检查——dq 事件在上方 tick 循环产生）
+        self._check_dq_timeout()
         self._ch = ch   # HUD 用
 
     def render_scene(self):
@@ -711,12 +781,6 @@ class FlightScreen(Screen):
                 if imgui.button("知道了", u(140), u(32)):
                     self.error = ""
                 imgui.end()
-            return
-        if self.stage == "track_select":
-            self.render_track_select()
-            return
-        if self.stage == "laps":
-            self.render_laps()
             return
         if self.stage == "loading":
             imgui.set_next_window_position(u(60), u(60))
@@ -802,6 +866,13 @@ class FlightScreen(Screen):
         imgui.pop_style_color(1)
 
     # ---- 竞速比赛接线（三期） ----
+    def _build_race_state(self) -> RaceState:
+        """按当前赛道构建 idle 态 RaceState（加载/重置/判罚复位三处共用）"""
+        t = self._track
+        return RaceState(
+            [(c.origin_b, c.normal_b, c.verts_b) for c in t.checkpoints],
+            self._laps_input, t.start_is_end, t.takeoff_pos_b)
+
     def _start_race(self):
         """开始比赛/再赛一次：回起飞点重置 + 进入发令（设计 §4.2）。
         位置重置联动加锁与换新电池（与 Esc 菜单「重置位置」同语义）"""
@@ -814,16 +885,27 @@ class FlightScreen(Screen):
             br()
 
     def _on_race_event(self, ev):
-        """RaceState 事件消费：beep 播声，其余事件状态机已自持（HUD 读态）"""
+        """RaceState 事件消费：beep 播声；dq 记红条锚点（渲染层消费）"""
         if ev["type"] == "beep":
             if self._beeps is not None:
                 self._beeps.play(FINAL_BEEP_FREQ if ev["final"] else BEEP_FREQ)
         elif ev["type"] == "dq":
             log.info("race dq: %s", ev["reason"])
+            self._dq_t0 = self._flight_time_s
+            self._dq_reason = f"取消资格：{ev['reason']}"
+
+    def _check_dq_timeout(self):
+        """判罚红条到时自动复位（用户 2026-11-29 改定）：DQ_BAR_SECS 仿真秒后
+        比赛重建为 idle（自由飞行语义——机体位置不动，可重新「开始比赛」）"""
+        if (self._race is not None and self._race.state == "dq"
+                and self._dq_t0 is not None
+                and self._flight_time_s - self._dq_t0 >= self.DQ_BAR_SECS):
+            self._race = self._build_race_state()
+            self._dq_t0 = None
 
     def _render_race_ui(self):
-        """竞速 UI：idle 开始按钮 / countdown 提示 / racing 信息条+marker /
-        finished 成绩面板 / dq 判罚面板"""
+        """竞速 UI（用户 2026-11-29 改定）：idle 开始按钮 / racing 仅 marker
+        （去掉顶部发令/圈数/用时信息显示）/ finished 成绩面板 / dq 判罚红条"""
         r = self._race
         io = imgui.get_io()
         if r.state == "idle":
@@ -835,25 +917,7 @@ class FlightScreen(Screen):
             if imgui.button("开始比赛", u(220), u(52)):
                 self._start_race()
             imgui.end()
-        elif r.state == "countdown":
-            imgui.set_next_window_position(
-                (io.display_size.x - u(240)) / 2, u(80))
-            imgui.begin("##race_count", flags=imgui.WINDOW_NO_TITLE_BAR |
-                        imgui.WINDOW_ALWAYS_AUTO_RESIZE |
-                        imgui.WINDOW_NO_BACKGROUND)
-            imgui.text("发令中……请保持在起飞点")
-            imgui.end()
         elif r.state == "racing":
-            imgui.set_next_window_position(
-                (io.display_size.x - u(420)) / 2, u(80))
-            imgui.begin("##race_info", flags=imgui.WINDOW_NO_TITLE_BAR |
-                        imgui.WINDOW_ALWAYS_AUTO_RESIZE |
-                        imgui.WINDOW_NO_BACKGROUND)
-            cur, total = r.gate_progress
-            lap_t = r.lap_elapsed(self._flight_time_s) or 0.0
-            imgui.text(f"圈 {r.lap}/{r.laps}   "
-                       f"本圈 {lap_t:6.2f} s   下一门 {cur}/{total}")
-            imgui.end()
             self._render_marker()
         elif r.state == "finished":
             imgui.set_next_window_position(
@@ -872,18 +936,22 @@ class FlightScreen(Screen):
                 self._back()
             imgui.end()
         elif r.state == "dq":
-            imgui.set_next_window_position(
-                (io.display_size.x - u(320)) / 2, u(120))
-            imgui.begin("##race_dq", flags=imgui.WINDOW_NO_COLLAPSE |
-                        imgui.WINDOW_ALWAYS_AUTO_RESIZE)
-            imgui.text("取消资格：抢跑")
-            imgui.separator()
-            if imgui.button("再赛一次", u(200), u(44)):
-                self._start_race()
-            imgui.same_line()
-            if imgui.button("返回", u(200), u(44)):
-                self._back()
-            imgui.end()
+            self._render_dq_bar()
+
+    def _render_dq_bar(self):
+        """判罚红条（用户改定，替代弹窗）：横贯屏幕的半透明红条、中央判罚
+        文本，背景层绘制（OSD/HUD 之上）；到时自动复位见 _check_dq_timeout"""
+        if self._dq_t0 is None:
+            return
+        io = imgui.get_io()
+        dl = imgui.get_background_draw_list()
+        h = u(84)
+        y = (io.display_size.y - h) / 2
+        dl.add_rect_filled(0.0, y, io.display_size.x, y + h,
+                           imgui.get_color_u32_rgba(0.85, 0.10, 0.10, 0.55))
+        self._draw_centered_text(
+            dl, 0.0, y, io.display_size.x, h,
+            imgui.get_color_u32_rgba(1.0, 1.0, 1.0, 0.95), self._dq_reason)
 
     def _render_marker(self):
         """下一检查点标注：方向正确（机体在 −Z 侧）绿圈；方向反了红叉；
@@ -921,9 +989,7 @@ class FlightScreen(Screen):
             t = self._track
             self._world.reset(t.takeoff_pos_b,
                               _glm_to_bullet_quat(t.takeoff_quat_b))
-            self._race = RaceState(
-                [(c.origin_b, c.normal_b, c.verts_b) for c in t.checkpoints],
-                self._laps_input, t.start_is_end, t.takeoff_pos_b)
+            self._race = self._build_race_state()
         else:
             self._world.reset(self._scene.spawn)
         if self._rec is not None:
