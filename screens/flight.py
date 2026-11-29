@@ -254,15 +254,22 @@ class FlightScreen(Screen):
             return
         avail_w = imgui.get_content_region_available_width()
         avail_h = max(u(240), io.display_size.y - u(240))
-        list_w = u(320)
-        info_w = avail_w - list_w - u(self.CARD_GAP)
+        t = self._track
+        scene = self._scene_of_track(t)
+        # 左面板宽度自适应内容（用户 2026-11-29 改定：窄到正好容纳内部信息）：
+        # 封面宽/按钮宽/最长文本行取最大 + 边距；列表吃掉剩余宽度
+        scene_name = scene.name if scene is not None else t.scene
+        texts = (t.name, f"场景：{scene_name}",
+                 f"检查点：{len(t.checkpoints)} 个",
+                 f"障碍物：{len(t.models)} 个")
+        text_w = max(imgui.calc_text_size(s).x for s in texts)
+        info_w = max(u(COVER_BOX_W), u(220), text_w) + u(32)
+        list_w = max(u(240), avail_w - info_w - u(self.CARD_GAP))
         # ---- 左：选定赛道信息面板 ----
         imgui.begin_child("##track_info", info_w, avail_h, border=True)
-        t = self._track
         imgui.text(t.name)
         imgui.separator()
         # 场景封面（借 cover_cache 纹理；dummy 占位后 draw list 直绘）
-        scene = self._scene_of_track(t)
         p0 = imgui.get_cursor_screen_pos()
         imgui.dummy(u(COVER_BOX_W), u(COVER_BOX_H))
         dl = imgui.get_window_draw_list()
@@ -282,7 +289,7 @@ class FlightScreen(Screen):
                                      imgui.get_color_u32_rgba(0.55, 0.55, 0.58, 1.0),
                                      "无封面")
         imgui.spacing()
-        imgui.text(f"场景：{scene.name if scene is not None else t.scene}")
+        imgui.text(f"场景：{scene_name}")
         imgui.text(f"检查点：{len(t.checkpoints)} 个")
         imgui.text(f"障碍物：{len(t.models)} 个")
         imgui.spacing()
