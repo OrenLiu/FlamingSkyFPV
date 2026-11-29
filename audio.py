@@ -7,7 +7,7 @@ import logging
 
 import numpy as np
 
-from race import BEEP_DUR
+from race import BEEP_DUR, FINAL_BEEP_DUR, FINAL_BEEP_FREQ
 
 log = logging.getLogger(__name__)
 
@@ -41,8 +41,11 @@ class BeepPlayer:
         except Exception as e:
             log.warning("mixer 初始化失败，发令声降级为静默: %s", e)
 
-    def play(self, freq, dur_s=BEEP_DUR):
-        """异步播放一声（不阻塞主循环；任何失败仅告警）"""
+    def play(self, freq, dur_s=None):
+        """异步播放一声（不阻塞主循环；任何失败仅告警）。dur_s=None 时
+        按频率自动选时长：终声频率→FINAL_BEEP_DUR，其余→BEEP_DUR"""
+        if dur_s is None:
+            dur_s = FINAL_BEEP_DUR if freq == FINAL_BEEP_FREQ else BEEP_DUR
         if not self.ok:
             return
         try:

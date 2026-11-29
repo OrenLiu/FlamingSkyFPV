@@ -11,9 +11,10 @@ import math
 import glm
 
 # ---- 发令声/发令时间线常量（todo.md 三期；用户裁定抢跑阈值） ----
-BEEP_FREQ = 392.00        # 发令声频率（三角波）Hz
-FINAL_BEEP_FREQ = 783.99  # 终声频率 Hz
-BEEP_DUR = 1.0            # 每声时长（秒）
+BEEP_FREQ = 440.00        # 发令声频率（三角波）Hz
+FINAL_BEEP_FREQ = 880.00  # 终声频率 Hz
+BEEP_DUR = 0.125          # 前三声时长（秒，1/8s 短音）
+FINAL_BEEP_DUR = 0.5      # 终声时长（秒）
 BEEP_GAP = 1.0            # 声间隔（秒）——三声每秒一声
 FALSE_START_DIST = 0.5    # 抢跑判罚位移阈值（米）
 FINAL_DELAY_MIN = 0.1     # 终声随机延迟下限（秒）
@@ -102,7 +103,8 @@ class RaceState:
     """竞速状态机：idle → countdown → racing → finished；countdown → dq。
 
     全时间线走仿真时钟（Esc 暂停即暂停比赛与发令，设计 §4.2）。时间线：
-    beep1@t0、beep2@t0+1s、beep3@t0+2s（各 1s 长）、终声@t0+3s+rand(0.1,3)；
+    beep1@t0、beep2@t0+1s、beep3@t0+2s（各 1/8s 短音）、终声@t0+3s+rand(0.1,3)
+    （0.5s 长音）；
     racing 自终声起跳。发令期间（countdown 全程）机体距 takeoff 位移
     > FALSE_START_DIST（0.5m，用户裁定）→ dq 抢跑。
     穿门只对「当前目标门」判定（其余门忽略）；圈序列 = [0..n-1] +

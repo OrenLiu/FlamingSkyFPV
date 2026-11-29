@@ -69,7 +69,7 @@ screens/flight.py ──→ track_loader.py（新）──→ 仅标准库
 
 ```
 idle（自由飞行，「开始比赛」按钮）
-→ countdown：机体 reset 到 takeoff；三声 392 Hz（每秒一声）后随机 0.1~3 s 播 783.99 Hz
+→ countdown：机体 reset 到 takeoff；三声 440 Hz 短音（各 1/8 s，每秒一声）后随机 0.1~3 s 播 880 Hz 终声（0.5 s）（2026-11-29 用户改定：原 392/783.99 Hz 各 1 s）
     └ 逐 tick 判定位移 >0.5 m → dq「取消资格：抢跑」
 → racing：最后一声起跳仿真时钟计时；按序穿门
     圈序列：start_is_end=true → 0,1,…,n-1,0；false → 0,1,…,n-1
@@ -92,7 +92,7 @@ idle（自由飞行，「开始比赛」按钮）
 
 ### 4.5 发令声
 
-- numpy 合成三角波（392.00 Hz ×3 每秒一声、783.99 Hz 终声）int16 → `pygame.mixer` + `sndarray`。
+- numpy 合成三角波（440.00 Hz ×3 每秒一声各 1/8 s、880.00 Hz 终声 0.5 s）int16 → `pygame.mixer` + `sndarray`。
 - mixer 初始化失败（无声环境）→ 静默降级（log 警告）；发令节奏与计时照常按时间推进，画面配文字提示（「哔…」/「开始！」类）。
 - 终声播放时机 = 第三声后随机 0.1~3 s，随机源 `random.uniform`，比赛逻辑只依赖时间线不依赖音频回调。
 
