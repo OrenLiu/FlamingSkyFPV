@@ -95,3 +95,126 @@ def project_marker(center_r, cam_pos, cam_quat, fov_y_deg, view_rect):
         return None
     return (x + (ndc_x * 0.5 + 0.5) * w,
             y + (1.0 - (ndc_y * 0.5 + 0.5)) * h)
+import random
+
+
+class RaceState:
+    """竞速状态机：idle → countdown → racing → finished；countdown → dq。
+
+    全时间线走仿真时钟（Esc 暂停即暂停比赛与发令，设计 §4.2）。时间线：
+    beep1@t0、beep2@t0+1s、beep3@t0+2s（各 1s 长）、终声@t0+3s+rand(0.1,3)；
+    racing 自终声起跳。发令期间（countdown 全程）机体距 takeoff 位移
+    > FALSE_START_DIST（0.5m，用户裁定）→ dq 抢跑。
+    穿门只对「当前目标门」判定（其余门忽略）；圈序列 = [0..n-1] +
+    start_is_end 追加尾门 0（首门即末门，用户文件语义）。
+    """
+
+    def __init__(self, geoms, laps, start_is_end, takeoff_pos, rng=None):
+        self._geoms = list(geoms)
+        self._laps = max(1, int(laps))
+        self._seq = list(range(len(self._geoms)))
+        if start_is_end and self._seq:
+            self._seq.append(0)
+        self._takeoff = tuple(float(v) for v in takeoff_pos[:3])
+        self._rng = rng if rng is not None else random.Random()
+        self.state = "idle"
+        self.lap_times = []
+        self.total_time = None
+        self._t0 = None
+        self._mi = 0            # 已播音数（0..3 短声）
+        self._final_t = None    # 终声（=开赛）时刻
+        self._prev = None       # 上一 tick 机体位置（穿门线段起点）
+        self._ptr = 0           # 全局穿门指针（展平多圈序列）
+        self._race_t0 = None
+        self._lap_t0 = None
+
+    def start(self, sim_time: float):
+        """任意态 → countdown（重置全部进度、重抽终声延迟）"""
+        self.state = "countdown"
+        self.lap_times = []
+        self.total_time = None
+        self._t0 = sim_time
+        self._mi = 0
+        self._prev = None
+        self._ptr = 0
+        self._race_t0 = self._lap_t0 = None
+        delay = self._rng.uniform(FINAL_DELAY_MIN, FINAL_DELAY_MAX)
+        self._final_t = sim_time + 3.0 * BEEP_GAP + delay
+
+    def update(self, pos, sim_time: float) -> list:
+        ev = []
+        if self.state == "countdown":
+            if math.dist(pos, self._takeoff) > FALSE_START_DIST:
+                self.state = "dq"
+                return [{"type": "dq", "reason": "抢跑"}]
+            while self._mi < 3 and sim_time >= self._t0 + self._mi * BEEP_GAP:
+                ev.append({"type": "beep", "final": False})
+                self._mi += 1
+            if sim_time >= self._final_t:
+                self.state = "racing"
+                self._prev = tuple(float(v) for v in pos[:3])
+                self._race_t0 = self._lap_t0 = self._final_t
+                ev.append({"type": "beep", "final": True})
+                ev.append({"type": "race_start", "t": self._final_t})
+        elif self.state == "racing":
+            # _seq 是「每圈序列」而 ptr 全局递增：对圈长取模回到圈内索引
+            # （laps=1 时取模恒等，多圈否则越界）
+            gi = self._ptr % len(self._seq)
+            origin, normal, verts = self._geoms[self._seq[gi]]
+            if self._prev is not None and crosses_forward(
+                    self._prev, pos, origin, normal, verts):
+                cp = self._seq[gi]
+                self._ptr += 1
+                ev.append({"type": "gate", "cp": cp, "seq": self._ptr,
+                           "total": len(self._seq) * self._laps})
+                if self._ptr % len(self._seq) == 0:
+                    lap_time = sim_time - self._lap_t0
+                    self._lap_t0 = sim_time
+                    self.lap_times.append(lap_time)
+                    lap_no = len(self.lap_times)
+                    ev.append({"type": "lap", "lap": lap_no, "time": lap_time})
+                    if lap_no >= self._laps:
+                        self.state = "finished"
+                        self.total_time = sim_time - self._race_t0
+                        ev.append({"type": "finish", "total": self.total_time})
+            self._prev = tuple(float(v) for v in pos[:3])
+        return ev
+
+    @property
+    def next_gate(self):
+        """当前目标门 cp 索引（racing 专用；其余态 None）"""
+        if self.state != "racing":
+            return None
+        return self._seq[self._ptr % len(self._seq)]
+
+    @property
+    def gate_progress(self):
+        """(当前门序 1 起, 总门数)——HUD「下一门 i/n」"""
+        if self.state != "racing":
+            return None
+        return (self._ptr + 1, len(self._seq) * self._laps)
+
+    @property
+    def laps(self):
+        return self._laps
+
+    @property
+    def lap(self):
+        """当前圈（1 起；finished 后 = 完成圈数 + 0）"""
+        if self.state == "racing":
+            return len(self.lap_times) + 1
+        return len(self.lap_times)
+
+    def elapsed(self, sim_time: float):
+        """开赛至今秒数（racing/finished 有值，其余 None）"""
+        if self.state == "finished":
+            return self.total_time
+        if self.state == "racing":
+            return sim_time - self._race_t0
+        return None
+
+    def lap_elapsed(self, sim_time: float):
+        """本圈已用时（racing 专用）"""
+        if self.state == "racing":
+            return sim_time - self._lap_t0
+        return None
