@@ -156,7 +156,7 @@ Example `config.json`:
   "model": "map.obj",
   "cover": "cover.png",
   "scale": 1.0,
-  "spawn": [0, 0, 2],
+  "spawn": [0, 2, 0],
   "sky": { "sun_yaw": 120, "sun_pitch": -30, "sun_color": [1.0, 0.6, 0.2] }
 }
 ```
@@ -167,7 +167,7 @@ Example `config.json`:
 | `model` | Yes | File name of the OBJ model inside the scene folder; used for both rendering and collision |
 | `cover` | No | Cover image file name, relative to the scene folder |
 | `scale` | No | Model scale factor, default `1.0` |
-| `spawn` | No | Spawn point `[x, y, z]` in meters, default `[0, 0, 2]` |
+| `spawn` | No | Spawn point `[x, y, z]` in meters, **y is up** (same perspective as the model; world coordinates, `scale` not applied), default `[0, 2, 0]` |
 | `sky` | No | `sun_yaw` and `sun_pitch` set the sun angles in degrees (default `30` and `-60`); `sun_color` is the sun color `[r, g, b]`; `panorama` is the file name of an equirectangular panorama inside the scene folder, used as the skybox by the "Quality First" preset (a procedural sky is generated when omitted) |
 | `sun_toward` | No | Top-level shorthand: sun direction `[yaw, pitch]` in degrees, equivalent to `sun_yaw` + `sun_pitch` in `sky`; an explicit `sky` entry wins |
 | `sun_color`, `ambient` | No | Top-level shorthand: sun color and ambient light color `[r, g, b]`, default `[0.8, 0.8, 0.75]` and `[0.45, 0.45, 0.45]` |

@@ -8,6 +8,7 @@ config/
 imgui.ini
 barrier/checkpoint/*
 barrier/models/*
+track/*
 
 # 环境文件
 .venv/
