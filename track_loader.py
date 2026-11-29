@@ -97,6 +97,9 @@ def build_checkpoint_geom(entry: dict, cp_def: CheckpointDef) -> CheckpointGeom:
     if len(toward) != 4:
         raise ValueError(f"toward 需要 4 分量 (w,x,y,z): {toward}")
     q = glm.quat(*toward)
+    # 非单位 toward 下渲染侧引擎 turn_quat 底层会归一化，解析层同构归一化
+    # 保证门几何与渲染一致
+    q = glm.normalize(q)
     size = [float(v) for v in entry.get("size", (1, 1))]
     if len(size) < 2:
         raise ValueError(f"size 至少 2 分量: {size}")

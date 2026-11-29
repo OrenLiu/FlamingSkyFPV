@@ -238,6 +238,9 @@ class FlightWorld:
         q = quat_b if isinstance(quat_b, glm.quat) else glm.quat(
             float(quat_b[0]), float(quat_b[1]), float(quat_b[2]),
             float(quat_b[3]))
+        # 防调用方传非单位四元数（渲染侧引擎 turn_quat 底层会归一化，
+        # 物理侧同构归一化保证碰撞体与渲染一致）
+        q = glm.normalize(q)
         px, py, pz = (float(pos_b[0]), float(pos_b[1]), float(pos_b[2]))
         tv = []
         for bx, by, bz in verts:
