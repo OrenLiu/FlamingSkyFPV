@@ -74,12 +74,13 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
 ### Features
 
 - **Custom scenes**: scenes, tracks and obstacles are scene units organized as folders — drop one into `scene/` and restart the program, and it shows up in the flight list.
-- **Race track mode** (竞速赛道模式): Load tracks from `track/` (barrier
+- **Race track mode**（竞速赛道模式）: Load tracks from `track/` (barrier
   models + directional checkpoints), set lap count and start the race —
   three count-down beeps plus a randomized final beep, false-start penalty;
   cross checkpoints in order (on-screen marker for the next gate: green
   circle when approaching from the correct side, red cross when reversed),
   with total and per-lap times shown at the finish.
+  See `docs/specs/2026-11-29-race-mode-design.md` for the track / barrier / checkpoint file formats.
 - **Every parameter is open**: Rate, PID, TPA, camera angle, weight, motor KV, battery, air drag and more are all adjustable, and take effect as soon as you save. Multiple drone presets can be created, copied, renamed, deleted and switched at any time.
 - **Two ways to tune**: in "Parameter Mode"（参数模式）you tune directly in the app; in "Virtual FC Mode"（虚拟飞控模式）Rate / PID / TPA are handed over to the Betaflight ground station and take effect as soon as you save.
 - **Realistic battery simulation**: voltage sag and capacity drain are modeled from battery chemistry, cell count, capacity and C-rating, with OSD warnings when the voltage gets low.
