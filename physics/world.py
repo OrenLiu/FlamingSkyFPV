@@ -156,6 +156,9 @@ class FlightWorld:
         self._prop_reverse = False
         # 场景 mesh 刚体 id（CCD 扫掠命中归属用；None=未加载场景）
         self._mesh_body = None
+        # 静态碰撞刚体集合（三期竞速）：场景 mesh + 全部障碍物刚体——CCD
+        # 扫掠/cps 归属判定用（薄壁障碍物同样受防隧穿保护，设计 §4.3）
+        self._static_bodies = set()
         # 渲染插值基准初始化（接线层 reset 前防御：body 初生位姿即基准）
         self._prev_pos, self._prev_quat = self._pose_snapshot()
 
@@ -217,6 +220,38 @@ class FlightWorld:
                 linkJointTypes=[p.JOINT_FIXED] * len(shapes),
                 linkJointAxis=[[1, 0, 0]] * len(shapes),
                 physicsClientId=self._cid)
+        # 归属集合重建：场景（重）加载后＝{场景 mesh}——障碍物在其后加载时
+        # 再逐个 add（load_barrier_mesh）；赋值而非 add，防换场景残留旧障碍
+        self._static_bodies = {self._mesh_body}
+
+    def load_barrier_mesh(self, obj_path: str, pos_b, quat_b,
+                          size=(1.0, 1.0, 1.0)) -> int:
+        """障碍物 OBJ → 变换后静态三角网格碰撞体（三期竞速）。
+
+        size 为模型局部（Y-up）逐轴倍数——与渲染侧 Model.size(w,h,l) 同
+        语义，缩放须按模型轴施加。parse_obj_collision 输出已是 bullet 序
+        (x_obj, -z_obj, y_obj)，逐分量对应模型 (x, z, y) 轴，故：
+        v_b = (x·sx, −z_obj·sz, y_obj·sy)。quat_b 为 glm 序 (w,x,y,z)。
+        刚体 id 记入 self._static_bodies（CCD 归属集合）。"""
+        verts, idx = parse_obj_collision(obj_path)
+        sx, sy, sz = (float(size[0]), float(size[1]), float(size[2]))
+        q = quat_b if isinstance(quat_b, glm.quat) else glm.quat(
+            float(quat_b[0]), float(quat_b[1]), float(quat_b[2]),
+            float(quat_b[3]))
+        px, py, pz = (float(pos_b[0]), float(pos_b[1]), float(pos_b[2]))
+        tv = []
+        for bx, by, bz in verts:
+            v = q * glm.vec3(bx * sx, by * sz, bz * sy)
+            tv.append((v.x + px, v.y + py, v.z + pz))
+        shape = p.createCollisionShape(
+            p.GEOM_MESH, vertices=tv, indices=idx, meshScale=(1, 1, 1),
+            physicsClientId=self._cid)
+        body = p.createMultiBody(0, shape, basePosition=(0, 0, 0),
+                                 physicsClientId=self._cid)
+        self._static_bodies.add(body)
+        log.info("barrier collision loaded: %s (%d tris) at %s",
+                 obj_path, len(idx) // 3, (px, py, pz))
+        return body
 
     def motor_thrusts_hover(self) -> list:
         """测试辅助：精确悬停单电机推力"""
@@ -257,7 +292,7 @@ class FlightWorld:
                       pos0[1] + lv0[1]/spd0 * reach0,
                       pos0[2] + lv0[2]/spd0 * reach0)],
                     physicsClientId=self._cid)[0]
-                if rs0[0] == self._mesh_body and rs0[2] < 1.0:
+                if rs0[0] in self._static_bodies and rs0[2] < 1.0:
                     nsub = min(64, math.ceil(travel_tick / CCD_MINI_STEP))
         h = dt / nsub
         drag_k = self._params.drag_k
@@ -319,7 +354,7 @@ class FlightWorld:
                     [(pos[0] + ux * reach, pos[1] + uy * reach,
                       pos[2] + uz * reach)],
                     physicsClientId=self._cid)[0]
-                if rs[0] == self._mesh_body and rs[2] < 1.0:
+                if rs[0] in self._static_bodies and rs[2] < 1.0:
                     hit, n = rs[3], rs[4]
                     # 法向几何（斜向命中正确）：间隙与钳位沿命中法线——沿射线
                     # 回退在斜向时法向投影不足，角点仍过面（取证：质心只退到
@@ -383,14 +418,15 @@ class FlightWorld:
             # 压地浅嵌有接触 → 豁免；静置接触闪烁的无接触子步嵌入 <2mm →
             # 不触发）。
             if self._mesh_body is not None:
-                cps = p.getClosestPoints(self._body, self._mesh_body, 0.0,
-                                         physicsClientId=self._cid)
                 best = None               # 最深浅嵌点对
-                for cp in cps:
-                    g = cp[8]
-                    if -CCD_CPS_MAX < g < -CCD_CPS_MIN and \
-                            (best is None or g < best[0]):
-                        best = (g, cp)
+                for _sb in self._static_bodies:
+                    cps = p.getClosestPoints(self._body, _sb, 0.0,
+                                             physicsClientId=self._cid)
+                    for cp in cps:
+                        g = cp[8]
+                        if -CCD_CPS_MAX < g < -CCD_CPS_MIN and \
+                                (best is None or g < best[0]):
+                            best = (g, cp)
                 if best is not None:
                     g, cp = best
                     # 穿透态 cp[7] 恒指 EPA 最小分离方向（多数侧）＝推离方向
