@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import time
+from pathlib import Path
 import imgui
 import pygame
 import soup3D
@@ -13,6 +14,10 @@ from physics.drone import (ARM_THROTTLE_MAX, BOX_ARM,
                            FlightController, eval_boxes)
 from physics.world import (FlightWorld, bullet_to_render, compose_camera_quat,
                            SIM_TICK)
+from track_loader import (list_tracks, apply_texture_replacement,
+                          pos_render_to_bullet, quat_render_to_bullet)
+from race import RaceState
+from audio import BeepPlayer
 from cover_cache import (cover_uv_crop, load_cover_texture, free_cover_texture,
                          COVER_BOX_W, COVER_BOX_H)
 from osd import compose_state, build_frame, OSD_COLS, OSD_ROWS
@@ -42,6 +47,11 @@ def _glyph_cell(display_w: float, display_h: float) -> tuple:
     return cell_w, cell_h, origin_x, origin_y
 
 
+def _glm_to_bullet_quat(q) -> tuple:
+    """(w,x,y,z) → bullet (x,y,z,w)（world.reset 参数序换算）"""
+    return (q[1], q[2], q[3], q[0])
+
+
 class FlightScreen(Screen):
     # 网格卡片布局：卡片宽/封面高复用 cover_cache.COVER_BOX_W/H，只留两个
     CARD_NAME_H = 36     # 卡片标题条高（含文字垂直居中）
@@ -52,10 +62,10 @@ class FlightScreen(Screen):
     OSD_FONT_PATH = "assets/osd_betaflight.mcm"
     OSD_GLYPH_W = MAX7456_FORMAT[2]
     OSD_GLYPH_H = MAX7456_FORMAT[3]
-    # 内部子状态：选场景 → 加载 → 飞行
+    # 内部子状态：选场景（竞速续选赛道/圈数）→ 加载 → 飞行
     def enter(self, app):
         self.app = app
-        self.stage = "select"       # select | loading | flying
+        self.stage = "select"       # select | track_select | laps | loading | flying
         self.error = ""
         self._covers = {}           # 场景目录 → (tex_id, w, h) | None（含失败缓存）
         self._scene = None          # SceneInfo
@@ -95,6 +105,16 @@ class FlightScreen(Screen):
         self._stats_armed_prev = False  # 统计跟踪的上一帧解锁态（沿检测）
         self._aux_us = []           # 本帧 AUX µs 缓存（快照消费；非 virtual_fc 恒空）
         self._boxes = frozenset()   # 本帧激活模式 box 缓存（同上）
+        # ---- 竞速模式状态（三期） ----
+        self._mode = "freestyle"      # freestyle | race（选择页模式页签切换）
+        self._tracks = []             # 竞速：当前场景的赛道列表
+        self._track = None            # TrackInfo
+        self._laps_input = 3          # 圈数输入框值（1~99）
+        self._barriers = []           # 障碍物 soup3D.Model（render_scene 直渲）
+        self._race = None             # RaceState（Task 8 接线）
+        self._beeps = None            # BeepPlayer（_load_track 懒建）
+        self._cam_pos = None          # 本帧相机位姿（marker 投影用，Task 8）
+        self._cam_quat = None
         # OSD 图集（Task 28）：脏标记在帧边界（update 顶部，imgui 帧外）烘焙——
         # 帧内禁 GL 创建（同封面纹理/_pending_preset_reload 先例）。virtual_fc
         # 仅参数页转换可变（飞行页存活期间稳定，enter 时判定一次即可）；
@@ -152,7 +172,12 @@ class FlightScreen(Screen):
         imgui.set_next_window_position(0, 0)
         imgui.set_next_window_size(*io.display_size)
         imgui.begin("##select", flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_BACKGROUND)
-        imgui.text("花式飞行——选择场景")
+        imgui.text("开始飞行——选择场景")
+        if imgui.radio_button("花式飞行", self._mode == "freestyle"):
+            self._mode = "freestyle"
+        imgui.same_line()
+        if imgui.radio_button("竞速赛道", self._mode == "race"):
+            self._mode = "race"
         imgui.separator()
         # 网格卡片：封面缩略图 + 名称按钮，按窗口宽度自动折行
         valid = [s for s in self.app.scenes if s.valid]
@@ -169,6 +194,51 @@ class FlightScreen(Screen):
         imgui.separator()
         if imgui.button("返回主菜单", u(200), u(40)):
             self._back()
+        imgui.end()
+
+    def render_track_select(self):
+        """竞速：列出当前场景下的赛道（valid 按钮进圈数页；invalid 文字行）"""
+        io = imgui.get_io()
+        imgui.set_next_window_position(0, 0)
+        imgui.set_next_window_size(*io.display_size)
+        imgui.begin("##track_select", flags=imgui.WINDOW_NO_TITLE_BAR |
+                    imgui.WINDOW_NO_BACKGROUND)
+        imgui.text(f"竞速赛道——{self._scene.name}")
+        imgui.separator()
+        valid = [t for t in self._tracks if t.valid]
+        for t in valid:
+            if imgui.button(f"{t.name}##trk_{t.dir.name}", u(320), u(44)):
+                self._track = t
+                self.stage = "laps"
+        if not valid:
+            imgui.text("该场景下没有可用赛道")
+        for t in self._tracks:
+            if not t.valid:
+                imgui.text(f"{t.name}（无效：{t.error}）")
+        imgui.separator()
+        if imgui.button("返回", u(200), u(40)):
+            self.stage = "select"
+        imgui.end()
+
+    def render_laps(self):
+        """竞速：圈数设置（默认 3，1~99）→ 开始加载"""
+        io = imgui.get_io()
+        imgui.set_next_window_position(0, 0)
+        imgui.set_next_window_size(*io.display_size)
+        imgui.begin("##laps", flags=imgui.WINDOW_NO_TITLE_BAR |
+                    imgui.WINDOW_NO_BACKGROUND)
+        imgui.text(f"赛道：{self._track.name}")
+        imgui.separator()
+        imgui.set_next_item_width(u(160))
+        changed, v = imgui.input_int("圈数", self._laps_input)
+        if changed:
+            self._laps_input = max(1, min(99, v))
+        imgui.separator()
+        if imgui.button("开始", u(200), u(44)):
+            self.stage = "loading"
+        imgui.same_line()
+        if imgui.button("返回", u(200), u(44)):
+            self.stage = "track_select"
         imgui.end()
 
     def _scene_card(self, s):
@@ -201,7 +271,11 @@ class FlightScreen(Screen):
         dl.add_rect(p.x, p.y, e.x, e.y, col_border)
         if clicked:
             self._scene = s
-            self.stage = "loading"
+            if self._mode == "race":
+                self._tracks = list_tracks(scene=s.dir.name)
+                self.stage = "track_select"
+            else:
+                self.stage = "loading"
 
     @staticmethod
     def _draw_centered_text(dl, x, y, w, h, col, text):
@@ -247,10 +321,52 @@ class FlightScreen(Screen):
         soup3D.light.ambient(*s.sky["ambient"])
         self._world = FlightWorld(self.app.drone_params)
         self._world.load_scene_mesh(str(obj), s.scale)
-        self._world.reset(s.spawn)
+        if self._mode == "race" and self._track is not None:
+            self._load_track()          # 障碍 + takeoff reset + RaceState
+        else:
+            self._world.reset(s.spawn)
         self._fc = FlightController(self.app.drone_params)
         self.stage = "flying"
         log.info("scene loaded in %.2fs: %s", time.perf_counter() - t0, s.name)
+
+    def _load_track(self):
+        """加载赛道障碍物（渲染模型 + 物理碰撞体）并把机体置 takeoff。
+
+        材质替换：open_mtl(data_only=True) → apply_texture_replacement
+        （holder 选项名匹配 track texture）→ Data 传 open_obj（每次独立
+        材质实例，引擎 API 事实见计划 Global Constraints）。"""
+        t = self._track
+        barriers = []
+        for m in t.models:
+            mtl_path = Path(m.obj_path).with_suffix(".mtl")
+            mtl_data = None
+            if mtl_path.exists():
+                mtl_data = soup3D.open_mtl(str(mtl_path), data_only=True)
+                if m.texture:
+                    apply_texture_replacement(mtl_data, m.holder, m.texture,
+                                              t.dir)
+            model = soup3D.open_obj(m.obj_path, mtl_data,
+                                    surface=self.app.preset.surface_class)
+            model.goto(*m.pos_r)
+            model.turn_quat(tuple(m.quat_r))
+            model.size(*m.size)
+            barriers.append(model)
+            # 画质包 post_load 钩子与场景模型同权（spec 4.4）
+            if self.app.preset.post_load is not None:
+                self.app.preset.post_load(
+                    model, str(mtl_path) if mtl_path.exists() else None)
+            self._world.load_barrier_mesh(
+                m.obj_path, pos_render_to_bullet(m.pos_r),
+                quat_render_to_bullet(m.quat_r), m.size)
+        self._barriers = barriers
+        self._world.reset(t.takeoff_pos_b,
+                          _glm_to_bullet_quat(t.takeoff_quat_b))
+        self._race = RaceState(
+            [(c.origin_b, c.normal_b, c.verts_b) for c in t.checkpoints],
+            self._laps_input, t.start_is_end, t.takeoff_pos_b)
+        self._beeps = BeepPlayer()
+        log.info("track loaded: %s (%d barriers, %d checkpoints, %d laps)",
+                 t.name, len(t.models), len(t.checkpoints), self._laps_input)
 
     def _teardown_scene(self):
         if self._scene is not None:
@@ -267,6 +383,11 @@ class FlightScreen(Screen):
         if self._world is not None:
             self._world.close()
             self._world = None
+        # 竞速资源：模型弃引用（未 show 不进引擎队列）；碰撞刚体随 world
+        # 销毁（p.disconnect）；RaceState/BeepPlayer 就地弃
+        self._barriers = []
+        self._race = None
+        self._beeps = None
 
     def _back(self):
         from .main_menu import MainMenuScreen
@@ -553,20 +674,18 @@ class FlightScreen(Screen):
         self._ch = ch   # HUD 用
 
     def render_scene(self):
-        """逐帧直渲场景模型（spike：显示列表路径失效；open_obj 按材质分面，
-        bando 约 15 个 Face → 每帧约 15 次 draw call）。
-        用 rend_cached（VENDORED 引擎缓存机制）：静态地图的顶点拆分与
-        VAO/VBO 仅首次建立，逐帧只 bind + 绘制（剖析 44ms → 0.3ms）；
-        use/unuse 与 is_dirty→update 保持每帧执行（uniform/矩阵仍需刷新）"""
+        """逐帧直渲场景模型与赛道障碍物（spike：显示列表路径失效；用
+        rend_cached：静态模型顶点拆分与 VAO/VBO 仅首次建立）"""
         if self.stage != "flying" or self._model is None:
             return
-        for face in self._model.faces:
-            surface = face.surface
-            if surface.is_dirty():
-                surface.update()
-            surface.use()
-            surface.rend_cached(face.mode, face.vertex)
-            surface.unuse()
+        for model in [self._model] + self._barriers:
+            for face in model.faces:
+                surface = face.surface
+                if surface.is_dirty():
+                    surface.update()
+                surface.use()
+                surface.rend_cached(face.mode, face.vertex)
+                surface.unuse()
 
     # ---- UI ----
     def render_ui(self):
@@ -579,6 +698,12 @@ class FlightScreen(Screen):
                 if imgui.button("知道了", u(140), u(32)):
                     self.error = ""
                 imgui.end()
+            return
+        if self.stage == "track_select":
+            self.render_track_select()
+            return
+        if self.stage == "laps":
+            self.render_laps()
             return
         if self.stage == "loading":
             imgui.set_next_window_position(u(60), u(60))
