@@ -24,7 +24,8 @@ from editor.picking import (axis_drag_t, axis_screen_hit, cam_quat,
                             ray_triangles, screen_angle, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
 from project_store import (CheckpointObj, GenGroup, ModelObj, Project,
-                           ReferenceObj, import_asset)
+                           ReferenceObj, copy_project, export_track,
+                           import_asset, save_project)
 from race import project_marker
 from scene_loader import list_scenes
 from static_render import render_static
@@ -93,6 +94,8 @@ class TrackEditorScreen(Screen):
         self.invalid_gen_ids = []         # 解析失败的生成器（同上）
         self.dialog = None                # ("kind", payload) 弹窗状态
         self.filedlg = None               # FileDialog 常驻实例
+        self.gen_form = None              # 生成器弹窗表单值 (title, values)
+        self._dialog_prev = None          # 上一帧 dialog（弹窗会话切换基准）
         self.box_drag_rect = None         # 框选矩形（UI 画）
         self.panel_before = {}            # 数值编辑会话快照 {key: before}
         # 交互状态
@@ -592,6 +595,52 @@ class TrackEditorScreen(Screen):
         state_before = project_state(self.proj)
         self.proj.takeoff = after
         self.undo.push("改起飞", state_before, project_state(self.proj))
+
+    # ---- 保存/导出/退出（Task 16）----
+    @property
+    def dirty(self) -> bool:
+        """有未保存改动（保存后可继续撤销，spec §7——栈不清、只比状态）"""
+        return project_state(self.proj) != self.saved_state
+
+    def save(self) -> "str | None":
+        try:
+            save_project(self.proj)
+            self.saved_state = project_state(self.proj)
+            return None
+        except OSError as e:
+            return f"保存失败：{e}"
+
+    def save_as(self, new_pid, new_name) -> "str | None":
+        """另存为：拷贝工程目录（含资产）→ 以新 pid 写入当前状态"""
+        try:
+            copy_project(self.proj.pid, new_pid)
+            self.proj.pid = new_pid
+            self.proj.name = new_name
+            return self.save()
+        except (OSError, ValueError) as e:
+            return str(e)
+
+    def export(self, track_id) -> "str | None":
+        try:
+            dest = export_track(self.proj, track_id)
+            log.info("exported track: %s", dest)
+            return None
+        except (ValueError, OSError) as e:
+            return str(e)
+
+    def request_quit(self):
+        self.dialog = ("quit_confirm", {}) if self.dirty else None
+        if not self.dialog:
+            self._do_quit()
+
+    def _do_quit(self, save_first: bool = False):
+        if save_first:
+            err = self.save()
+            if err:
+                self.dialog = ("error", {"msg": err})
+                return
+        from .main_menu import MainMenuScreen
+        self.app.switch(MainMenuScreen())
 
     # ---- 事件路由（spec §4.6：want_capture 门控）----
     def handle_event(self, event):

@@ -1,6 +1,7 @@
 """赛道编辑器 imgui 面板（3.2）：工具栏/检查点列表/选中信息/物件栏/
 文件选择器/弹窗。状态全部在 TrackEditorScreen 上，本模块纯绘制+回调。
-FileDialog 已随 Task 15 加入；draw_popups（保存/导出/错误弹窗）在 Task 16。"""
+FileDialog 已随 Task 15 加入；draw_popups（保存/导出/退出/错误弹窗）已随
+Task 16 加入。"""
 import math
 
 import glm
@@ -8,7 +9,7 @@ import imgui
 from ui_scale import u
 
 from editor.generators import default_params
-from project_store import import_asset   # Task 15 参考图导入接线用
+from project_store import _PID_RE, import_asset   # _PID_RE=Task 16 标识净化
 from screens.track_editor import TAKEOFF_UID, snap3
 
 
@@ -22,6 +23,7 @@ def draw_ui(ed):
         _draw_box_rect(ed)
     draw_gen_dialog(ed)          # 生成器参数表单弹窗（Task 14）
     draw_file_dialog(ed)         # 文件选择器（参考图/贴图选图，Task 15）
+    draw_popups(ed)              # 保存/导出/退出/错误弹窗（Task 16）
 
 
 def draw_toolbar(ed):
@@ -511,3 +513,84 @@ def draw_file_dialog(ed):
                     name = import_asset(picked, ed.proj.pid, "tex")
                     o.texture[payload["opt"]] = name
                     ed.rebuild_textures(o)
+
+
+def draw_popups(ed):
+    """弹窗分派：save_as / export / quit_confirm / error（spec §6）。
+    ed.dialog=(kind, payload)；文本输入状态存 payload。"""
+    # 会话切换清理（Task 14 遗留，控制器裁定）：离开一个弹窗会话（dialog
+    # 关闭或 kind 变化）时清旧残留——gen_form（生成器表单值）与 filedlg
+    # （FileDialog 实例，含 picked 点选残留）；从 None 新开不清（当帧其他
+    # 绘制函数刚初始化的会话不能拆）
+    prev = getattr(ed, "_dialog_prev", None)
+    if prev is not None:
+        prev_kind = prev[0] if isinstance(prev, tuple) else None
+        cur_kind = ed.dialog[0] if isinstance(ed.dialog, tuple) else None
+        if cur_kind != prev_kind:
+            ed.gen_form = None
+            ed.filedlg = None
+    ed._dialog_prev = ed.dialog
+    if not isinstance(ed.dialog, tuple):
+        return
+    kind, payload = ed.dialog
+
+    def _input(key, label, default):
+        v = payload.setdefault(key, default)
+        changed, nv = imgui.input_text(label, v, 64)
+        if changed:
+            payload[key] = nv
+        return payload[key]
+
+    if kind == "save_as":
+        title = "另存为工程"
+    elif kind == "export":
+        title = "导出为赛道"
+    else:
+        title = None
+    if title:
+        imgui.open_popup(title)
+        if imgui.begin_popup_modal(title, flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+            # 预填种子：工具栏 save_as 弹窗存 "pid"、export 存 "tid"（Task 13
+            # 实现与简报 Step 2 键名不一致——此处两者兼容，行为=预填工程 pid）
+            pid = _input("pid", "标识（目录名）",
+                         payload.get("pid", payload.get("tid", "")))
+            name = _input("name", "名称", payload.get("name", ed.proj.name))
+            if imgui.button("确定", u(100), u(30)):
+                # 标识净化（安全，控制器裁定）：进 store 前先白名单校验——
+                # export_track 不校验 track_id，放行 "../" 会越出 track/ 落盘
+                if not _PID_RE.match(pid or ""):
+                    payload["error"] = (f"非法标识: {pid!r}"
+                                        "（仅字母数字_-，≤64 字符）")
+                else:
+                    err = (ed.save_as(pid, name) if kind == "save_as"
+                           else ed.export(pid))
+                    ed.dialog = ("error", {"msg": err}) if err else None
+            imgui.same_line()
+            if imgui.button("取消", u(100), u(30)):
+                ed.dialog = None
+            if "error" in payload:
+                imgui.text(payload["error"])
+            imgui.end_popup()
+    elif kind == "quit_confirm":
+        imgui.open_popup("未保存的改动")
+        if imgui.begin_popup_modal("未保存的改动",
+                                   flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+            imgui.text("工程有未保存的改动。")
+            if imgui.button("保存并退出", u(120), u(30)):
+                ed._do_quit(save_first=True)
+            imgui.same_line()
+            if imgui.button("不保存退出", u(120), u(30)):
+                from .main_menu import MainMenuScreen
+                ed.app.switch(MainMenuScreen())
+            imgui.same_line()
+            if imgui.button("取消", u(80), u(30)):
+                ed.dialog = None
+            imgui.end_popup()
+    elif kind == "error":
+        imgui.open_popup("错误")
+        if imgui.begin_popup_modal("错误",
+                                   flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+            imgui.text(payload.get("msg", "未知错误"))
+            if imgui.button("知道了", u(100), u(30)):
+                ed.dialog = None
+            imgui.end_popup()
