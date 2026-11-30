@@ -3,6 +3,7 @@
 约定与 race.project_marker 同源：view=lookAt(eye, eye+q·(0,0,-1), q·(0,1,0))、
 proj=glm.perspective(radians(fov), w/h, 0.1, 1024)。"""
 import glm
+import math
 
 
 def cam_quat(yaw_deg: float, pitch_deg: float) -> glm.quat:
@@ -121,3 +122,29 @@ def screen_rect_overlap(a, b) -> bool:
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     return (ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah)
+
+
+def axis_drag_t(anchor, axis, ray_o, ray_d) -> float:
+    """两直线最近点：返回射线参数 t，使 ray_o+t·ray_d 距 axis 直线
+    （过 anchor 方向 axis）最近——手柄轴向拖拽的位移参数。平行回退 0。"""
+    w0 = glm.vec3(*ray_o) - glm.vec3(*anchor)
+    a = glm.vec3(*axis)
+    A = glm.dot(ray_d, ray_d)
+    B = glm.dot(ray_d, a)
+    C = glm.dot(a, a)
+    D = glm.dot(ray_d, w0)
+    E = glm.dot(a, w0)
+    denom = A * C - B * B
+    if abs(denom) < 1e-12:
+        return 0.0
+    return (B * E - C * D) / denom
+
+
+def screen_angle(px, py, ax, ay) -> float:
+    """鼠标绕锚点的屏幕方位角（弧度，屏幕右手系）——旋转手柄角度差用"""
+    return math.atan2(py - ay, px - ax)
+
+
+def quantize(v: float, step: float) -> float:
+    """Ctrl 精准模式步进量化（移动 0.5m / 旋转 15° / 缩放 0.1）"""
+    return round(v / step) * step
