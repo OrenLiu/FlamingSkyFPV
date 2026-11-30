@@ -28,7 +28,8 @@ from project_store import (CheckpointObj, GenGroup, ModelObj, Project,
 from race import project_marker
 from scene_loader import list_scenes
 from static_render import render_static
-from track_loader import load_barrier_model, load_checkpoint_def
+from track_loader import (apply_texture_replacement, load_barrier_model,
+                          load_checkpoint_def)
 from .base import Screen
 from .editor_render import LinePainter, QuadPainter
 
@@ -209,11 +210,20 @@ class TrackEditorScreen(Screen):
                 bd = self.barrier_defs.get(m.type)
                 if bd is None:
                     continue             # 资产缺失：占位线框（渲染层处理）
-                mtl = (bd.dir / bd.model).with_suffix(".mtl")
-                model = soup3D.open_obj(
-                    str(bd.dir / bd.model),
-                    str(mtl) if mtl.exists() else None,
-                    surface=self.app.preset.surface_class)
+                # 材质替换（flight._load_track 同款三步链）：open_mtl 出纯
+                # Data → holder 匹配替换（颜色原样、贴图按工程目录解析）→
+                # Data 传 open_obj；不替换时 mtl_data 为 None，open_obj 自
+                # 己按路径读 .mtl（与旧行为一致）
+                mtl_path = (bd.dir / bd.model).with_suffix(".mtl")
+                mtl_data = None
+                if mtl_path.exists():
+                    mtl_data = soup3D.open_mtl(str(mtl_path), data_only=True)
+                    if m.texture:
+                        apply_texture_replacement(
+                            mtl_data, bd.holder, m.texture,
+                            Path("project") / self.proj.pid)
+                model = soup3D.open_obj(str(bd.dir / bd.model), mtl_data,
+                                        surface=self.app.preset.surface_class)
                 self._obj_models[m.uid] = model
                 self.apply_transform(m)
         for uid in list(self._obj_models):
