@@ -1,0 +1,123 @@
+"""编辑器拾取几何（3.2）：逆投影、射线求交、框选——纯 glm 数学。
+
+约定与 race.project_marker 同源：view=lookAt(eye, eye+q·(0,0,-1), q·(0,1,0))、
+proj=glm.perspective(radians(fov), w/h, 0.1, 1024)。"""
+import glm
+
+
+def cam_quat(yaw_deg: float, pitch_deg: float) -> glm.quat:
+    """编辑器相机四元数：yaw 绕 Y（+ 向左转）、pitch 绕 X（+ 抬头）"""
+    qy = glm.angleAxis(glm.radians(yaw_deg), glm.vec3(0, 1, 0))
+    qx = glm.angleAxis(glm.radians(pitch_deg), glm.vec3(1, 0, 0))
+    return qy * qx
+
+
+def _perspective(fov_y_deg, w, h) -> glm.mat4:
+    return glm.perspective(glm.radians(fov_y_deg), w / h, 0.1, 1024.0)
+
+
+def screen_to_ray(px, py, cam_pos, cam_quat_, fov_y_deg, view_rect):
+    """屏幕像素 → 世界射线 (origin, dir)。逆投影：ndc → inv(proj) 齐次除
+    → view 系方向 → q 旋到世界（view 旋转部分 = q⁻¹，故方向左乘 q）。"""
+    x, y, w, h = view_rect
+    ndc = glm.vec4((px - x) / w * 2.0 - 1.0, 1.0 - (py - y) / h * 2.0,
+                   1.0, 1.0)
+    p = glm.inverse(_perspective(fov_y_deg, w, h)) * ndc
+    d_view = glm.normalize(glm.vec3(p.x / p.w, p.y / p.w, p.z / p.w))
+    q = cam_quat_ if isinstance(cam_quat_, glm.quat) else glm.quat(*cam_quat_)
+    return glm.vec3(*cam_pos), glm.normalize(q * d_view)
+
+
+def ray_obb(o, d, center, half, quat) -> "float | None":
+    """射线-OBB（slab 法）：局部空间求交，命中返回射线参数 t>0"""
+    q = quat if isinstance(quat, glm.quat) else glm.quat(*quat)
+    qi = glm.inverse(q)
+    lo = qi * (glm.vec3(*o) - glm.vec3(*center))
+    ld = qi * glm.vec3(*d)
+    tmin, tmax = -1e30, 1e30
+    for i in range(3):
+        if abs(ld[i]) < 1e-9:
+            if lo[i] < -half[i] or lo[i] > half[i]:
+                return None
+        else:
+            t1 = (-half[i] - lo[i]) / ld[i]
+            t2 = (half[i] - lo[i]) / ld[i]
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return None
+    if tmin > 1e-6:
+        return tmin
+    if tmax > 1e-6:
+        return tmax       # 起点在盒内（编辑器抓取容错）
+    return None
+
+
+def obb_corners(center, half, quat) -> list:
+    q = quat if isinstance(quat, glm.quat) else glm.quat(*quat)
+    c = glm.vec3(*center)
+    out = []
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for sz in (-1, 1):
+                out.append(c + q * glm.vec3(sx * half[0], sy * half[1],
+                                            sz * half[2]))
+    return out
+
+
+def parse_obj_triangles(path) -> tuple:
+    """OBJ → (verts, tris)：仅 v/f 行，f 扇形三角化，负索引按 OBJ 相对
+    寻址。编辑器专用（场景地面射线求交），不依赖引擎。"""
+    verts, tris = [], []
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "v":
+            verts.append((float(parts[1]), float(parts[2]),
+                          float(parts[3])))
+        elif parts[0] == "f":
+            idx = []
+            for tok in parts[1:]:
+                i = int(tok.split("/")[0])
+                idx.append(i - 1 if i > 0 else len(verts) + i)
+            for k in range(1, len(idx) - 1):
+                tris.append((idx[0], idx[k], idx[k + 1]))
+    return verts, tris
+
+
+def ray_triangles(o, d, verts, tris) -> "float | None":
+    """Möller–Trumbore 全三角形扫描，返回最近命中参数 t；未命中 None"""
+    o, d = glm.vec3(*o), glm.vec3(*d)
+    best = None
+    eps = 1e-9
+    for i0, i1, i2 in tris:
+        v0, v1, v2 = (glm.vec3(*verts[i0]), glm.vec3(*verts[i1]),
+                      glm.vec3(*verts[i2]))
+        e1, e2 = v1 - v0, v2 - v0
+        p = glm.cross(d, e2)
+        det = glm.dot(e1, p)
+        if abs(det) < eps:
+            continue
+        inv = 1.0 / det
+        t_ = (o - v0) * inv
+        u = glm.dot(t_, p)
+        if u < -eps or u > 1.0 + eps:
+            continue
+        q = glm.cross(t_, e1)
+        v = glm.dot(d, q)
+        if v < -eps or u + v > 1.0 + eps:
+            continue
+        t = glm.dot(e2, q)
+        if t > eps and (best is None or t < best):
+            best = t
+    return best
+
+
+def screen_rect_overlap(a, b) -> bool:
+    """两屏幕矩形 (x,y,w,h) 相交判定（框选）"""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return (ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah)
