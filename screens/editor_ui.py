@@ -2,12 +2,14 @@
 文件选择器/弹窗。状态全部在 TrackEditorScreen 上，本模块纯绘制+回调。
 FileDialog 已随 Task 15 加入；draw_popups（保存/导出/退出/错误弹窗）已随
 Task 16 加入。"""
+import copy
 import math
 
 import glm
 import imgui
 from ui_scale import u
 
+from editor.commands import project_state
 from editor.generators import default_params
 from project_store import _PID_RE, import_asset   # _PID_RE=Task 16 标识净化
 from screens.track_editor import TAKEOFF_UID, snap3
@@ -87,6 +89,10 @@ def draw_toolbar(ed):
     refs = ed.proj.references
     target = [r for r in refs if r.uid in ed.selection]
     scope = target if target else refs
+    # 撤销入栈裁定（终审 I-2）：滑条/覆盖按钮仅在 scope 恰为单个参考图时
+    # 入栈——多选/全部时 ("ref", uid) 键只能记 scope[0] 一份快照，语义不
+    # 严谨；多/零个时直改不入栈
+    single = len(scope) == 1
     imgui.set_cursor_pos((u(400), u(44)))
     imgui.text("参考图透明度")
     imgui.same_line()
@@ -96,13 +102,28 @@ def draw_toolbar(ed):
                                      0.0, 1.0, "%.2f")
     imgui.pop_item_width()
     if changed and scope:
+        if single:     # 拖动即时生效；首帧记 (opacity, top) 会话快照
+            ed.panel_before.setdefault(("ref", scope[0].uid),
+                                       (scope[0].opacity, scope[0].top))
         for r in scope:
             r.opacity = op
+    # 失焦入栈（is_item_deactivated_after_edit 须紧随滑条项本身调用）
+    if single and imgui.is_item_deactivated_after_edit():
+        snap = ed.panel_before.pop(("ref", scope[0].uid), None)
+        if snap is not None:
+            ed.commit_ref_style(scope[0], snap)
     imgui.same_line()
     if imgui.button("覆盖:最上层" if (scope and scope[0].top)
                     else "覆盖:可遮挡", u(120), u(28)):
-        for r in scope:
-            r.top = not r.top
+        if single:
+            r0 = scope[0]
+
+            def _flip():
+                r0.top = not r0.top
+            ed.undo.commit(ed.proj, "切换覆盖方式", _flip)
+        else:
+            for r in scope:
+                r.top = not r.top
     imgui.end()
     imgui.pop_style_color(1)
 
@@ -261,9 +282,16 @@ def _draw_texture_editor(ed, o):
             else [0.8, 0.8, 0.8]
         changed, c = imgui.color_edit3(f"{opt}", *col)
         if changed:
+            # 颜色编辑撤销（终审 I-2）：首帧 changed 深拷贝记 texture 快照
+            # （panel_before 范式，与数值编辑同款），失焦时 commit_texture
+            ed.panel_before.setdefault(("tex", o.uid),
+                                       copy.deepcopy(o.texture))
             o.texture[opt] = list(c)
         # 材质替换发生在模型打开层，需重开（不带 changed——失焦即重开）
         if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(("tex", o.uid), None)
+            if snap is not None:
+                ed.commit_texture(o, snap)
             ed.rebuild_textures(o)
         if imgui.button("用图片…", u(88), u(24)):
             ed.dialog = ("file", {"purpose": "texture",
@@ -511,8 +539,12 @@ def draw_file_dialog(ed):
                           if x.uid == payload.get("uid")), None)
                 if o is not None:
                     name = import_asset(picked, ed.proj.pid, "tex")
+                    # 换贴图撤销（终审 I-2）：赋值前拍工程快照，push 入栈
+                    before_state = project_state(ed.proj)
                     o.texture[payload["opt"]] = name
                     ed.rebuild_textures(o)
+                    ed.undo.push("换贴图", before_state,
+                                 project_state(ed.proj))
 
 
 def draw_popups(ed):

@@ -85,6 +85,7 @@ class TrackEditorScreen(Screen):
         self._lines = None                # LinePainter
         self._quads = {}                  # uid -> QuadPainter（参考图）
         self._obj_models = {}             # uid -> soup3D.Model（障碍物实例）
+        self._obj_tex = {}                # uid -> 开档时 texture 深拷贝（重开判据）
         self.barrier_defs = {}            # type -> BarrierModelDef
         self._bbox = {}                   # type -> (center, half) 局部包围盒
         self.cp_defs = {}                 # type -> CheckpointDef
@@ -175,6 +176,7 @@ class TrackEditorScreen(Screen):
             self._sun = None
         self._scene_model = None
         self._obj_models = {}            # 未 show 的模型弃引用即可
+        self._obj_tex = {}
         if self._lines is not None:
             self._lines.dispose()
             self._lines = None
@@ -197,6 +199,7 @@ class TrackEditorScreen(Screen):
             q.dispose()
         self._quads = {}
         self._obj_models.clear()
+        self._obj_tex.clear()
         self._scene_model = None
         self.invalid_barrier_names.clear()   # enter 的 _load_assets 会重收集
         self.invalid_cp_names.clear()
@@ -205,10 +208,17 @@ class TrackEditorScreen(Screen):
 
     # ---- 对象渲染实例 ----
     def rebuild_render_models(self):
-        """同步 proj.models → _obj_models（新增开模型、删除弃引用）。
-        变换不在此处理（apply_transform 增量改既有实例）。"""
-        live = {id(m) for m in self.proj.models}
+        """同步 proj.models → _obj_models（新增开模型、删除弃引用），并对
+        每个仍存在的模型全量重放变换（goto/turn_quat/size，幂等廉价）——
+        undo/redo 的 apply_state 用快照深拷贝重绑 proj.models（新实例、同
+        uid），只按 uid 跳过会让网格停在拖后位姿（终审 I-1）；粘贴等一切
+        重绑路径同覆盖。材质在开模型时烘焙：texture 与开档快照（_obj_tex）
+        不同则弃实例重开，撤销材质编辑后视口才回退（终审 I-2 配套）。"""
         for m in self.proj.models:
+            cached = self._obj_tex.get(m.uid)
+            if m.uid in self._obj_models and cached is not None \
+                    and m.texture != cached:
+                self._obj_models.pop(m.uid)   # 材质已变：弃实例走重开分支
             if m.uid not in self._obj_models:
                 bd = self.barrier_defs.get(m.type)
                 if bd is None:
@@ -228,10 +238,12 @@ class TrackEditorScreen(Screen):
                 model = soup3D.open_obj(str(bd.dir / bd.model), mtl_data,
                                         surface=self.app.preset.surface_class)
                 self._obj_models[m.uid] = model
-                self.apply_transform(m)
+                self._obj_tex[m.uid] = copy.deepcopy(m.texture)
+            self.apply_transform(m)      # 既有实例也重放：重绑后位姿同步
         for uid in list(self._obj_models):
             if not any(m.uid == uid for m in self.proj.models):
                 del self._obj_models[uid]
+                self._obj_tex.pop(uid, None)
 
     def apply_transform(self, m):
         """把 ModelObj 的 pos/toward/size 应用到渲染实例（变更时调用）"""
@@ -479,6 +491,7 @@ class TrackEditorScreen(Screen):
                 self.proj.generators = [g for g in self.proj.generators
                                         if g.gid != gid]   # 组空则清参数
             self._obj_models.pop(uid, None)
+            self._obj_tex.pop(uid, None)
             q = self._quads.pop(uid, None)
             if q:
                 q.dispose()
@@ -595,6 +608,25 @@ class TrackEditorScreen(Screen):
         state_before = project_state(self.proj)
         self.proj.takeoff = after
         self.undo.push("改起飞", state_before, project_state(self.proj))
+
+    def commit_texture(self, o, before):
+        """材质编辑的撤销入栈（终审 I-2，同 commit_obj_transform 快照法）：
+        临时还原 before 拍工程快照、再还原现状后 push。before 为编辑前的
+        texture 深拷贝（dict）；视觉重开由调用侧 rebuild_textures 负责"""
+        after = o.texture
+        o.texture = before
+        state_before = project_state(self.proj)
+        o.texture = after
+        self.undo.push("改材质", state_before, project_state(self.proj))
+
+    def commit_ref_style(self, r, before):
+        """参考图透明度滑条失焦的撤销入栈（同上快照法）；before 为编辑前
+        的 (opacity, top) 二元组（覆盖按钮走 undo.commit，不经此）"""
+        after = (r.opacity, r.top)
+        r.opacity, r.top = before
+        state_before = project_state(self.proj)
+        r.opacity, r.top = after
+        self.undo.push("改参考图透明度", state_before, project_state(self.proj))
 
     # ---- 保存/导出/退出（Task 16）----
     @property
