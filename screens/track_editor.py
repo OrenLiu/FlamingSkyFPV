@@ -6,6 +6,7 @@ UI 面板绘制在 screens/editor_ui.py（状态在本类上）。"""
 import copy
 import itertools
 import logging
+import math
 from pathlib import Path
 
 import glm
@@ -16,9 +17,10 @@ from ui_scale import u
 
 from editor.commands import UndoStack, project_state
 from editor.generators import list_generators
-from editor.picking import (cam_quat, checkpoint_segments, obb_corners,
-                            obb_segments, parse_obj_triangles, ray_obb,
-                            ray_triangles, screen_rect_overlap,
+from editor.picking import (axis_drag_t, axis_screen_hit, cam_quat,
+                            checkpoint_segments, obb_corners, obb_segments,
+                            parse_obj_triangles, quantize, ray_obb,
+                            ray_triangles, screen_angle, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
 from project_store import CheckpointObj, ModelObj, Project, ReferenceObj
 from race import project_marker
@@ -33,6 +35,12 @@ log = logging.getLogger(__name__)
 TAKEOFF_UID = -1        # 起飞位姿的保留选择标识
 CTRL_MOVE_STEP = 0.5    # 精准模式步进（spec §4.3）
 GIZMO_SCREEN_PX = 90.0  # 手柄轴的屏幕长度基准（像素）
+
+
+def _qmul_tuple(qd: glm.quat, q0: tuple) -> tuple:
+    """世界侧左乘四元数（旋转绕世界轴），返回 (w,x,y,z) 元组"""
+    r = qd * glm.quat(*q0)
+    return (r.w, r.x, r.y, r.z)
 
 
 class TrackEditorScreen(Screen):
@@ -299,8 +307,8 @@ class TrackEditorScreen(Screen):
         self._render_overlays()
 
     def _render_overlays(self):
-        """覆盖层：参考图 → 检查点轮廓 → 选中 OBB → 起飞标记。
-        view/proj 与 race.project_marker 同式自算。手柄绘制在 Task 12 接入。"""
+        """覆盖层：参考图 → 检查点轮廓 → 选中 OBB → 起飞标记 → 手柄。
+        view/proj 与 race.project_marker 同式自算。"""
         q = self.cam_quat_now()
         eye = self.cam_pos
         view = glm.lookAt(eye, eye + q * glm.vec3(0, 0, -1),
@@ -341,6 +349,8 @@ class TrackEditorScreen(Screen):
         segs += takeoff_segments(self.proj.takeoff, TAKEOFF_UID in self.selection)
         if self._lines is not None and segs:
             self._lines.draw(segs, view, proj, width=u(1))
+        # 5) 变换手柄（Task 12 接线）
+        self._gizmo_draw(view, proj)
 
     # ---- 选择 ----
     def _uid_obj(self, uid):
@@ -478,8 +488,10 @@ class TrackEditorScreen(Screen):
         elif event.type == pygame.MOUSEBUTTONUP:
             if event.button == 2 and self._drag and self._drag[0] in ("cam", "pan"):
                 self._drag = None
-            elif event.button == 1 and self._drag and self._drag[0] == "box":
-                self._finish_box(event.pos)
+            elif event.button == 1:
+                self._gizmo_end()   # 手柄拖拽收尾（非 gizmo 态为无操作）
+                if self._drag and self._drag[0] == "box":
+                    self._finish_box(event.pos)
         elif event.type == pygame.KEYDOWN:
             if io.want_capture_keyboard:
                 return
@@ -496,7 +508,7 @@ class TrackEditorScreen(Screen):
                 if not shift:
                     self.place = None    # Shift 按住 → 连续放置
             return
-        if self._gizmo_pick(pos) is not None:      # Task 12 实现
+        if self._gizmo_pick(pos) is not None:      # 手柄优先于框选/拾取
             return
         self._drag = ("box", pos)        # 待定：抬键时判点击/框选
 
@@ -546,17 +558,205 @@ class TrackEditorScreen(Screen):
             scale = self.cam_pos.y * 0.0026    # 距地面越远平移越快（近似）
             self.cam_pos -= right * rel[0] * scale
             self.cam_pos += up * rel[1] * scale
-        elif kind == "gizmo":                  # Task 12 接管
+        elif kind == "gizmo":
             self._gizmo_motion(pos)
 
-    # ---- 手柄桩（Task 12 实现；本任务仅占位保证路由可跑）----
-    def _gizmo_pick(self, pos):
-        """手柄命中检测：命中返回部件标识，未命中 None"""
-        return None
+    # ---- 手柄（Task 12：移动/旋转/缩放三模式 + Ctrl 精准步进）----
+    GIZMO_AXES = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0),
+                  "z": (0.0, 0.0, 1.0)}
+    AXIS_COL = {"x": (1, 0.3, 0.3, 1), "y": (0.4, 1, 0.4, 1),
+                "z": (0.35, 0.55, 1, 1)}
+
+    def _gizmo_anchor(self):
+        """手柄锚点=选中包围盒中心（渲染系）"""
+        return glm.vec3(*self._selection_center())
+
+    def _gizmo_len(self, anchor) -> float:
+        """手柄轴世界长度：恒定屏幕像素（GIZMO_SCREEN_PX）换算"""
+        dist = glm.distance(self.cam_pos, anchor)
+        return dist * math.tan(math.radians(soup3D.proj_fov / 2)) \
+            * (GIZMO_SCREEN_PX / self.view_rect()[3]) * 2.0
+
+    def _selected_transformables(self):
+        """选中集合里的可变换物件（uid 从 1 起，不含起飞标记——后者单独走
+        _move_takeoff / rotate 分支末尾的 yaw 累加）"""
+        return [o for o in self.proj.models + self.proj.checkpoints
+                + self.proj.references if o.uid in self.selection]
+
+    def _gizmo_pick(self, pos) -> "str | None":
+        """左键按下时的手柄命中（move/scale=三轴；rotate 圈近似为轴端点）。
+        命中返回轴名并存 _drag 起点快照，未命中 None。
+        snap0 第 2 槽：模型/检查点存 toward 四元数、参考图存 yaw 度数
+        （ReferenceObj 无 toward 字段，简报原样必 AttributeError——实现修正）。"""
+        if not self.selection:
+            return None
+        anchor = self._gizmo_anchor()
+        anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
+                                   tuple(self.cam_pos), self.cam_quat_now(),
+                                   soup3D.proj_fov, self.view_rect())
+        if anchor_xy is None:
+            return None
+        L = self._gizmo_len(anchor)
+        ends = {}
+        for name, axis in self.GIZMO_AXES.items():
+            tip = anchor + glm.vec3(*axis) * L
+            xy = project_marker((tip.x, tip.y, tip.z), tuple(self.cam_pos),
+                                self.cam_quat_now(), soup3D.proj_fov,
+                                self.view_rect())
+            if xy is not None:
+                ends[name] = xy
+        hit = axis_screen_hit(anchor_xy, ends, pos[0], pos[1], u(10))
+        if hit is None:
+            return None
+        # 记录拖拽起点快照（before）与轴（snap0 按 uid 存 pos/朝向/size 三元组；
+        # tk0 存起飞位姿起点——移动/旋转均从起点绝对重算，若加在当前值上，
+        # 多次 motion 事件会累加漂移，与物件的 snap0 绝对语义不一致）
+        objs = self._selected_transformables()
+        self._drag = ("gizmo", {"axis": hit,
+                                "before": project_state(self.proj),
+                                "snap0": {o.uid: (tuple(o.pos),
+                                                  float(o.yaw)
+                                                  if isinstance(o, ReferenceObj)
+                                                  else tuple(o.toward),
+                                                  tuple(o.size))
+                                          for o in objs},
+                                "tk0": tuple(self.proj.takeoff),
+                                "anchor": (anchor.x, anchor.y, anchor.z),
+                                "t0": self._axis_t(anchor, hit, pos),
+                                "a0": None})
+        return hit
+
+    def _axis_t(self, anchor, axis_name, pos):
+        """鼠标射线在手柄轴上的最近点参数 t（拖拽位移度量）"""
+        origin, d = self._ray(*pos)
+        return axis_drag_t(anchor, self.GIZMO_AXES[axis_name], origin, d)
 
     def _gizmo_motion(self, pos):
-        """手柄拖拽步进（gizmo 拖拽态由 Task 12 接管）"""
-        pass
+        """拖拽中：按模式应用变换（实时；松手才入撤销栈）"""
+        st = self._drag[1]
+        axis = glm.vec3(*self.GIZMO_AXES[st["axis"]])
+        anchor = glm.vec3(*st["anchor"])
+        ctrl = pygame.key.get_pressed()[pygame.K_LCTRL]
+        objs = self._selected_transformables()
+        if self.gizmo == "move":
+            t = self._axis_t(st["anchor"], st["axis"], pos)
+            delta = t - st["t0"]
+            if ctrl:
+                delta = quantize(delta, CTRL_MOVE_STEP)
+            for o in objs:
+                if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
+                    continue
+                p0 = glm.vec3(*st["snap0"][o.uid][0])
+                o.pos = tuple(p0 + axis * delta)
+                self.apply_transform(o)
+            self._move_takeoff(st, axis * delta)
+        elif self.gizmo == "rotate":
+            anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
+                                       tuple(self.cam_pos),
+                                       self.cam_quat_now(),
+                                       soup3D.proj_fov, self.view_rect())
+            if anchor_xy is None:
+                return
+            a = screen_angle(pos[0], pos[1], *anchor_xy)
+            if st["a0"] is None:
+                st["a0"] = a
+                return
+            # 角度差先 wrap 到 (-π, π]：裸差在跨 ±π 支点瞬间会突跳 2π
+            # （控制器裁定，简报为裸差）
+            a_diff = (a - st["a0"] + math.pi) % (2.0 * math.pi) - math.pi
+            deg = glm.degrees(a_diff)
+            # 轴朝向相机与否决定旋向（投影到视线判符号）
+            view_dir = glm.normalize(self.cam_pos - anchor)
+            sign = 1.0 if glm.dot(axis, view_dir) >= 0 else -1.0
+            deg *= sign
+            if ctrl:
+                deg = quantize(deg, 15.0)
+            qd = glm.angleAxis(glm.radians(deg), glm.normalize(axis))
+            for o in objs:
+                if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
+                    continue
+                q0 = st["snap0"][o.uid][1]
+                if isinstance(q0, float):
+                    # 参考图无 toward：仅 Y 轴旋转改 yaw（x/z 对贴地图无意义）
+                    if st["axis"] == "y":
+                        o.yaw = q0 + deg
+                    continue
+                o.toward = _qmul_tuple(qd, q0)
+                o.pos = tuple(anchor + qd * (glm.vec3(*st["snap0"][o.uid][0])
+                                             - anchor))
+                self.apply_transform(o)
+            # 起飞标记旋转只取 yaw 分量（x/z 轴旋转对 yaw 无意义，忽略）；
+            # 从 tk0 绝对重算（简报原样加在当前值上，多次 motion 会累加漂移）
+            if TAKEOFF_UID in self.selection and st["axis"] == "y":
+                self.proj.takeoff = (*st["tk0"][:3], st["tk0"][3] + deg)
+        elif self.gizmo == "scale":
+            t = self._axis_t(st["anchor"], st["axis"], pos)
+            if abs(st["t0"]) < 1e-6:
+                return
+            f = t / st["t0"]
+            for o in objs:
+                if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
+                    continue
+                s0 = st["snap0"][o.uid][2]
+                if isinstance(o, ReferenceObj):
+                    # 参考图 size=(面内 x, z)：x/z 轴各缩对应分量，y 轴无意义
+                    idx = {"x": 0, "z": 1}.get(st["axis"])
+                else:
+                    # 模型 3 分量逐轴；检查点 2 分量（局部 x/y），z 轴越界跳过
+                    idx = {"x": 0, "y": 1, "z": 2}.get(st["axis"])
+                if idx is None or idx >= len(s0):
+                    continue
+                # 只动被缩分量（Ctrl 量化也只作用于它，未触碰的轴不变）
+                v = max(0.05, quantize(s0[idx] * f, 0.1)) if ctrl \
+                    else max(0.05, s0[idx] * f)
+                o.size = s0[:idx] + (v,) + s0[idx + 1:]
+                self.apply_transform(o)
+
+    def _move_takeoff(self, st, delta):
+        """选中含起飞标记时，移动同步 takeoff（从 tk0 绝对重算；旋转仅取
+        yaw 分量，在 rotate 分支末尾内联处理）"""
+        if TAKEOFF_UID not in self.selection:
+            return
+        tk = st["tk0"]
+        self.proj.takeoff = (tk[0] + delta.x, tk[1] + delta.y,
+                             tk[2] + delta.z, tk[3])
+
+    def _gizmo_end(self):
+        """松开左键（_finish_box 分支前调用）：有位移才入撤销栈
+        （push 内部 before==after 时不入栈）。"""
+        if self._drag and self._drag[0] == "gizmo":
+            st = self._drag[1]
+            self._drag = None
+            self.undo.push("变换", st["before"], project_state(self.proj))
+
+    def _gizmo_draw(self, view, proj):
+        """手柄线段（渲染系 → LinePainter）。move/scale=三轴；rotate=三圈
+        （每圈 32 段折线近似）。"""
+        if not self.selection:
+            return
+        anchor = self._gizmo_anchor()
+        L = self._gizmo_len(anchor)
+        segs = []
+        if self.gizmo in ("move", "scale"):
+            for name, col in self.AXIS_COL.items():
+                tip = anchor + glm.vec3(*self.GIZMO_AXES[name]) * L
+                segs += (anchor.x, anchor.y, anchor.z, *col,
+                         tip.x, tip.y, tip.z, *col)
+        else:                              # rotate：三轴正交圆
+            for name, col in self.AXIS_COL.items():
+                axis = glm.vec3(*self.GIZMO_AXES[name])
+                u_ = glm.vec3(0, 1, 0) if name != "y" else glm.vec3(1, 0, 0)
+                v_ = glm.cross(axis, u_)
+                prev = None
+                for i in range(33):
+                    a = i / 32 * 2 * math.pi
+                    p = anchor + (u_ * math.cos(a) + v_ * math.sin(a)) \
+                        * L * 0.8
+                    if prev is not None:
+                        segs += (*prev, *col, p.x, p.y, p.z, *col)
+                    prev = (p.x, p.y, p.z)
+        if self._lines is not None and segs:
+            self._lines.draw(segs, view, proj, width=u(2))
 
     def _on_key(self, event):
         k = event.key
@@ -568,6 +768,8 @@ class TrackEditorScreen(Screen):
         elif k == pygame.K_s:
             self.gizmo = "scale"
         elif k == pygame.K_z and mod & pygame.KMOD_CTRL:
+            if self._drag and self._drag[0] == "gizmo":
+                return    # 拖拽中禁 undo/redo：snap0 引用旧实例，中途换栈必错
             if mod & pygame.KMOD_SHIFT:
                 self.undo.redo(self.proj)
             else:
@@ -577,6 +779,8 @@ class TrackEditorScreen(Screen):
                                + self.proj.checkpoints
                                + self.proj.references} | {TAKEOFF_UID}
         elif k == pygame.K_a and mod & pygame.KMOD_CTRL:
+            if self._drag and self._drag[0] == "gizmo":
+                return    # 拖拽中禁全选：变换目标集合突变
             if mod & pygame.KMOD_SHIFT:        # 全不选
                 self.clear_selection()
             else:                              # 全选（物件+起飞标记）
@@ -584,8 +788,12 @@ class TrackEditorScreen(Screen):
                                   + self.proj.checkpoints
                                   + self.proj.references} | {TAKEOFF_UID}
         elif k == pygame.K_c and mod & pygame.KMOD_CTRL:
+            if self._drag and self._drag[0] == "gizmo":
+                return    # 拖拽中禁复制：拷走的是半变换中间态
             self.copy_selected()
         elif k == pygame.K_v and mod & pygame.KMOD_CTRL:
+            if self._drag and self._drag[0] == "gizmo":
+                return    # 拖拽中禁粘贴：改列表即改 snap0 语义
             self.paste(self.ground_hit(*pygame.mouse.get_pos()))
         elif k == pygame.K_DELETE:
             self.delete_selected()

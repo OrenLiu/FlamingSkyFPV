@@ -150,6 +150,23 @@ def quantize(v: float, step: float) -> float:
     return round(v / step) * step
 
 
+def axis_screen_hit(anchor_xy, axes_endpoints, px, py, tol_px: float):
+    """手柄轴屏幕命中：点到「锚→端点」线段的距离 < tol_px 的最近轴。
+    axes_endpoints: {axis_name: (ex, ey)}。"""
+    ax, ay = anchor_xy
+    best, best_d = None, tol_px
+    for name, (bx, by) in axes_endpoints.items():
+        dx, dy = bx - ax, by - ay
+        L2 = dx * dx + dy * dy
+        t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((px - ax) * dx
+                                                    + (py - ay) * dy) / L2))
+        cx, cy = ax + t * dx, ay + t * dy
+        d = math.hypot(px - cx, py - cy)
+        if d < best_d:
+            best, best_d = name, d
+    return best
+
+
 def checkpoint_segments(c, cp_def, col) -> list:
     """检查点轮廓线段（渲染系）：shape×size → toward 旋转 → +pos，闭合。
     cp_def 缺失用默认矩形。返回扁平 7 分量/点 ×2 点/线列表。"""
