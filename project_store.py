@@ -5,7 +5,6 @@
 工程 config 是 track config 的超集：多 generators[]（生成器组）、
 references[]（参考图）、条目 gid（生成器组归属，序列化字段）。
 uid 为运行时选择标识，永不序列化。"""
-import copy
 import json
 import logging
 from dataclasses import dataclass, field
@@ -170,3 +169,78 @@ def save_project(proj: Project, root="project") -> None:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
                    encoding="utf-8")
     tmp.replace(d / "config.json")
+
+
+# ---- Task 2：工程列表 / 新建 / 复制 / 删除 / 资产导入 ----
+import re
+import shutil
+
+_PID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")   # 工程标识白名单
+
+
+@dataclass
+class ProjectInfo:
+    pid: str
+    name: str = ""
+    valid: bool = True
+    error: str = ""
+
+
+def list_projects(root="project") -> list:
+    """枚举工程；非法标 invalid 不剔除（scene/track 惯例）"""
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    out = []
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or not (d / "config.json").is_file():
+            continue
+        try:
+            p = load_project(d.name, root)
+            info = ProjectInfo(pid=d.name, name=p.name)
+        except Exception as e:
+            info = ProjectInfo(pid=d.name, valid=False, error=str(e))
+            log.warning("invalid project '%s': %s", d.name, e)
+        info.name = info.name or d.name
+        out.append(info)
+    return out
+
+
+def create_project(pid, name, scene, root="project") -> Project:
+    if not _PID_RE.match(pid or ""):
+        raise ValueError(f"非法工程标识: {pid!r}（仅字母数字_-，≤64 字符）")
+    if (Path(root) / pid).exists():
+        raise FileExistsError(f"工程已存在: {pid}")
+    proj = Project(pid=pid, name=name, scene=scene)
+    save_project(proj, root)
+    return proj
+
+
+def copy_project(pid, new_pid, root="project") -> None:
+    if not _PID_RE.match(new_pid or ""):
+        raise ValueError(f"非法工程标识: {new_pid!r}")
+    src, dst = Path(root) / pid, Path(root) / new_pid
+    if not src.is_dir():
+        raise FileNotFoundError(f"工程不存在: {pid}")
+    if dst.exists():
+        raise FileExistsError(f"工程已存在: {new_pid}")
+    shutil.copytree(src, dst)
+
+
+def delete_project(pid, root="project") -> None:
+    shutil.rmtree(Path(root) / pid)   # 不存在时抛 FileNotFoundError（调用方先确认）
+
+
+def import_asset(src, pid, prefix, root="project") -> str:
+    """拷贝图片进工程目录，内容哈希命名（同内容幂等，不重复占空间）。
+    返回工程目录内文件名。"""
+    import hashlib
+    src = Path(src)
+    data = src.read_bytes()
+    name = f"{prefix}_{hashlib.sha256(data).hexdigest()[:12]}{src.suffix.lower()}"
+    d = Path(root) / pid
+    d.mkdir(parents=True, exist_ok=True)
+    target = d / name
+    if not target.exists():
+        target.write_bytes(data)
+    return name
