@@ -181,6 +181,16 @@ Example `config.json`:
 
 Only OBJ + MTL models are supported at the moment. Scenes with an invalid `config.json` or a missing model file are marked "invalid"（无效）and skipped rather than disappearing from the list. See "Data Directory" below for where scenes are stored.
 
+### Track Editor
+
+Enter "Track Editor"（赛道编辑）from the main menu to build tracks in a what-you-see-is-what-you-get 3D view.
+
+- **Projects vs. tracks**: edits are saved to `project/{project id}/config.json` (keeping editing info such as generator groups and reference images), while "Export as Track"（导出为赛道）produces a `track/{track id}/` folder for Race mode — after export, generator output and base models all become plain obstacle models.
+- **3D editing**: scroll to dolly / middle-drag to orbit / Shift+middle-drag to pan; left-click to pick, drag a box to select; `g/r/s` switch the move/rotate/scale gizmos (hold `Ctrl` for stepped precise adjustments); `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo; `Ctrl+A` / `Ctrl+Shift+A` select all/none; `Ctrl+C` / `Ctrl+V` copy/paste; `Delete` deletes.
+- **Checkpoints**: managed in crossing order in the left panel (reorder with ▲▼); the 3D view can switch between number and heading-arrow annotations.
+- **Generators**: `barrier/generators/{id}/` (a `config.json` parameter definition + a `gen.py` script whose `generate(params)` returns models/checkpoint entries with the same schema as track files) batch-produce combos such as multi-gate chains; tweak the parameters and regenerate the whole group.
+- **Reference images**: add a base image from the toolbar, tiled on the ground to help with layout; adjust its opacity and "always on top / occludable"（最上层/可遮挡）mode.
+
 ### Graphics Presets and Shader Packs
 
 Switch shader preset packs in "Settings → Graphics Preset"（画质预设）:

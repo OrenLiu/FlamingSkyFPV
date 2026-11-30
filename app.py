@@ -449,11 +449,15 @@ class App:
         from screens.main_menu import MainMenuScreen
         import os
         if os.environ.get("FLAME_EDITOR_PROJECT"):
-            # 编辑器冒烟入口（Task 17 正式保留）：直接进编辑器页
+            # 编辑器冒烟入口（Task 17 正式保留）：直接进编辑器页（需本地已有该工程）
             from project_store import load_project
             from screens.track_editor import TrackEditorScreen
             self.switch(TrackEditorScreen(
                 load_project(os.environ["FLAME_EDITOR_PROJECT"])))
+        elif os.environ.get("FLAME_EDITOR_SMOKE"):
+            # 选择页冒烟入口：进工程选择页
+            from screens.editor_project_select import EditorSelectScreen
+            self.switch(EditorSelectScreen())
         else:
             self.switch(MainMenuScreen())
         self._frames_left = max_frames
