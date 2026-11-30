@@ -2196,11 +2196,12 @@ git commit -m "feat: 编辑器 Screen 骨架——场景/相机/渲染/拾取（
                         self.proj.references):
                 if o in lst:
                     lst.remove(o)
-            if o.gid is not None and not any(
-                    x.gid == o.gid for x in self.proj.models
+            gid = getattr(o, "gid", None)   # ReferenceObj 无 gid 字段
+            if gid is not None and not any(
+                    x.gid == gid for x in self.proj.models
                     + self.proj.checkpoints):
                 self.proj.generators = [g for g in self.proj.generators
-                                        if g.gid != o.gid]   # 组空则清参数
+                                        if g.gid != gid]     # 组空则清参数
             self._obj_models.pop(uid, None)
             q = self._quads.pop(uid, None)
             if q:
@@ -2261,7 +2262,7 @@ git commit -m "feat: 编辑器 Screen 骨架——场景/相机/渲染/拾取（
         if event.type == pygame.MOUSEWHEEL:
             if io.want_capture_mouse:
                 return
-            # 沿视线前后（指数步长）：1.1^wheel × 2m
+            # 沿视线前后（线性步长 2m/格）
             q = self.cam_quat_now()
             fwd = q * glm.vec3(0, 0, -1)
             self.cam_pos += fwd * (event.y * 2.0)
@@ -2272,7 +2273,7 @@ git commit -m "feat: 编辑器 Screen 骨架——场景/相机/渲染/拾取（
                 self._drag = ("pan" if pygame.key.get_pressed()
                               [pygame.K_LSHIFT] or pygame.key.get_pressed()
                               [pygame.K_RSHIFT] else "cam") , event.pos
-            elif event.button == 0:
+            elif event.button == 1:     # 左键（pygame：1左2中3右）
                 self._on_left_down(event.pos)
             elif event.button == 3 and self.place is not None:
                 self.place = None        # 右键退出放置模式
@@ -2282,7 +2283,7 @@ git commit -m "feat: 编辑器 Screen 骨架——场景/相机/渲染/拾取（
         elif event.type == pygame.MOUSEBUTTONUP:
             if event.button == 2 and self._drag and self._drag[0] in ("cam", "pan"):
                 self._drag = None
-            elif event.button == 0 and self._drag and self._drag[0] == "box":
+            elif event.button == 1 and self._drag and self._drag[0] == "box":
                 self._finish_box(event.pos)
         elif event.type == pygame.KEYDOWN:
             if io.want_capture_keyboard:
