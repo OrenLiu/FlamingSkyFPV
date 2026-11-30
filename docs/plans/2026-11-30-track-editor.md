@@ -1755,6 +1755,7 @@ class TrackEditorScreen(Screen):
         self.dialog = None                # ("kind", payload) 弹窗状态
         self.filedlg = None               # FileDialog 常驻实例
         self.box_drag_rect = None         # 框选矩形（UI 画）
+        self.panel_before = {}            # 数值编辑会话快照 {key: before}
         # 交互状态
         self._drag = None                 # ("cam"/"pan"/"box"/"gizmo", payload)
         self._clipboard = None            # (anchor_pos, [ModelObj/CheckpointObj])
@@ -2763,13 +2764,24 @@ def draw_sel_panel(ed):
             ed.copy_selected()
     if ed.TAKEOFF_UID in ed.selection and len(objs) <= 1:
         tk = ed.proj.takeoff
-        changed, v = imgui.input_float3("起飞位置", *tk[:3],
-                                        format="%.2f")
-        if changed and imgui.is_item_deactivated_after_edit():
-            ed.commit_takeoff((*v, tk[3]))
+        # 数值编辑撤销：首帧 changed 记快照（ed.panel_before），widget 失焦
+        # (is_item_deactivated_after_edit) 时入栈——两事件不同帧，不可同帧判与
+        changed, v = imgui.input_float3("起飞位置", *tk[:3], format="%.2f")
+        if changed:
+            ed.panel_before.setdefault(("takeoff",), tuple(tk))
+            ed.proj.takeoff = (*v, tk[3])
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(("takeoff",), None)
+            if snap is not None:
+                ed.commit_takeoff(snap)
         changed, yaw = imgui.input_float("起飞朝向°", tk[3], step=1.0)
-        if changed and imgui.is_item_deactivated_after_edit():
-            ed.commit_takeoff((*tk[:3], yaw))
+        if changed:
+            ed.panel_before.setdefault(("takeoff",), tuple(tk))
+            ed.proj.takeoff = (*tk[:3], yaw)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(("takeoff",), None)
+            if snap is not None:
+                ed.commit_takeoff(snap)
     imgui.end()
 
 
@@ -2782,25 +2794,35 @@ def _draw_single_obj(ed, o):
         imgui.text(f"检查点：{o.type}")
     else:
         imgui.text(f"参考图：{o.file}")
-    # 位置（数值编辑=撤销单元，deactivate 后入栈）
-    before = (tuple(o.pos), tuple(o.toward), tuple(o.size))
+    # 数值编辑撤销（三控件共用一份会话快照）：首帧 changed 记快照到
+    # ed.panel_before，widget 失焦（is_item_deactivated_after_edit）时入栈
+    # ——changed 与 deactivated 不同帧，不可同帧判与
+    key = ("obj", o.uid)
     changed, v = imgui.input_float3("位置", *o.pos, format="%.2f")
     if changed:
+        ed.panel_before.setdefault(key, (tuple(o.pos), tuple(o.toward),
+                                         tuple(o.size)))
         o.pos = tuple(v)
         ed.apply_transform(o)
-    if changed and imgui.is_item_deactivated_after_edit():
-        ed.commit_obj_transform(o, before)
+    if imgui.is_item_deactivated_after_edit():
+        snap = ed.panel_before.pop(key, None)
+        if snap is not None:
+            ed.commit_obj_transform(o, snap)
     # 姿态（欧拉度）与尺寸
     import glm
     q = glm.quat(*o.toward)
     e = glm.degrees(glm.eulerAngles(q))       # (pitch, yaw, roll)
     changed, ev = imgui.input_float3("姿态°", *e, step=1.0)
     if changed:
+        ed.panel_before.setdefault(key, (tuple(o.pos), tuple(o.toward),
+                                         tuple(o.size)))
         qn = glm.quat(glm.radians(glm.vec3(*ev)))
         o.toward = (qn.w, qn.x, qn.y, qn.z)
         ed.apply_transform(o)
-    if changed and imgui.is_item_deactivated_after_edit():
-        ed.commit_obj_transform(o, before)
+    if imgui.is_item_deactivated_after_edit():
+        snap = ed.panel_before.pop(key, None)
+        if snap is not None:
+            ed.commit_obj_transform(o, snap)
     n = 2 if isinstance(o, CheckpointObj) else 3
     if isinstance(o, ReferenceObj):
         changed, yaw = imgui.input_float("朝向°", o.yaw, step=1.0)
@@ -2811,10 +2833,14 @@ def _draw_single_obj(ed, o):
                                          *(o.size + (1.0,) * (3 - n))[:3],
                                          step=0.1, format="%.2f")
         if changed:
+            ed.panel_before.setdefault(key, (tuple(o.pos), tuple(o.toward),
+                                             tuple(o.size)))
             o.size = tuple(sv[:n])
             ed.apply_transform(o)
-        if changed and imgui.is_item_deactivated_after_edit():
-            ed.commit_obj_transform(o, before)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
     # 材质替换（模型）
     if isinstance(o, ModelObj) and o.type in ed.barrier_defs:
         _draw_texture_editor(ed, o)
@@ -2837,7 +2863,7 @@ def _draw_texture_editor(ed, o):
         changed, c = imgui.color_edit3(f"{opt}", *col)
         if changed:
             o.texture[opt] = list(c)
-        if changed and imgui.is_item_deactivated_after_edit():
+        if imgui.is_item_deactivated_after_edit():
             ed.rebuild_textures(o)      # 材质替换发生在模型打开层，需重开
         if imgui.button("用图片…", u(88), u(24)):
             ed.dialog = ("file", {"purpose": "texture",
@@ -2971,14 +2997,14 @@ def _draw_box_rect(ed):
         self.undo.push("改参数", state_before, project_state(self.proj))
         self.apply_transform(o)
 
-    def commit_takeoff(self, new_takeoff):
-        """起飞位姿数值编辑的撤销入栈（同上快照法）"""
-        old = self.proj.takeoff
-        self.proj.takeoff = tuple(new_takeoff)
-        after = project_state(self.proj)
-        self.proj.takeoff = old
-        self.undo.push("改起飞", project_state(self.proj), after)
-        self.proj.takeoff = tuple(new_takeoff)
+    def commit_takeoff(self, before_snap):
+        """起飞位姿数值编辑的撤销入栈（同 commit_obj_transform 快照法）；
+        before_snap 为编辑前的 takeoff 四元组"""
+        after = tuple(self.proj.takeoff)
+        self.proj.takeoff = tuple(before_snap)
+        state_before = project_state(self.proj)
+        self.proj.takeoff = after
+        self.undo.push("改起飞", state_before, project_state(self.proj))
 
     def rebuild_textures(self, o):
         """材质变更后重开该物件渲染实例（材质替换发生在 open_obj 层）"""
