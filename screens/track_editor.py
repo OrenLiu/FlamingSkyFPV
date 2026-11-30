@@ -475,6 +475,9 @@ class TrackEditorScreen(Screen):
             if io.want_capture_mouse:
                 return
             if event.button == 2:        # 中键：旋转（Shift=平移）
+                if self._drag is not None and self._drag[0] == "gizmo":
+                    return   # 手柄拖拽中不覆盖：丢弃含 before/snap0 的 st 会
+                             # 让已施加的变换沦为无撤销记录的孤儿态
                 shift = (pygame.key.get_pressed()[pygame.K_LSHIFT]
                          or pygame.key.get_pressed()[pygame.K_RSHIFT])
                 self._drag = ("pan" if shift else "cam"), event.pos
@@ -665,9 +668,11 @@ class TrackEditorScreen(Screen):
             # （控制器裁定，简报为裸差）
             a_diff = (a - st["a0"] + math.pi) % (2.0 * math.pi) - math.pi
             deg = glm.degrees(a_diff)
-            # 轴朝向相机与否决定旋向（投影到视线判符号）
+            # 轴朝向相机与否决定旋向：dot≥0（轴指向相机）时屏幕角正方向
+            # （y 向下=视觉顺时针）与右手系正旋转（视觉逆时针）相反，取 -1；
+            # 反之取 +1（审查修正：原两支恰好写反，旋向恒反向）
             view_dir = glm.normalize(self.cam_pos - anchor)
-            sign = 1.0 if glm.dot(axis, view_dir) >= 0 else -1.0
+            sign = -1.0 if glm.dot(axis, view_dir) >= 0 else 1.0
             deg *= sign
             if ctrl:
                 deg = quantize(deg, 15.0)
@@ -796,6 +801,8 @@ class TrackEditorScreen(Screen):
                 return    # 拖拽中禁粘贴：改列表即改 snap0 语义
             self.paste(self.ground_hit(*pygame.mouse.get_pos()))
         elif k == pygame.K_DELETE:
+            if self._drag and self._drag[0] == "gizmo":
+                return    # 拖拽中禁删除：会造出跨删除的撤销单元
             self.delete_selected()
         elif k == pygame.K_ESCAPE:
             self.place = None
