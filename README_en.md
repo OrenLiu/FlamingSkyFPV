@@ -94,6 +94,7 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
 | Menu | Description |
 | --- | --- |
 | Start Flying（开始飞行） | Pick a scene and fly. Freestyle is available now; racing is planned for a later release |
+| Track Editor（赛道编辑） | Open the track editor and build tracks in a what-you-see-is-what-you-get view (see "Track Editor" below) |
 | Settings（设置） | Display mode (Fullscreen / Fixed-size Window / Windowed), resolution, frame-rate limit, graphics preset |
 | Drone Parameters（无人机参数） | Manage drone presets, adjust flight parameters, connect a ground station |
 | RC Channel Setup（遥控通道设置） | Configure the channels of your radio / gamepad, or start the setup wizard |
@@ -212,6 +213,9 @@ Settings, drone presets, radio configuration, scenes, home-made shader packs and
 | `config/rc.json` | Radio channel configuration |
 | `config/drones/` | Drone presets |
 | `scene/` | Scenes |
+| `track/` | Racing tracks (produced by the track editor's "Export as Track" command, or added manually) |
+| `project/` | Track editor projects: the editable track plus project assets; exporting produces a `track/` |
+| `barrier/` | Shared library of barrier models, checkpoints and generators, referenced by tracks and projects |
 | `shader_packs/` | Home-made shader packs |
 | `logs/` | Run logs, one file per launch |
 
