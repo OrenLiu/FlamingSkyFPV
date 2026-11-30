@@ -447,7 +447,15 @@ class App:
     # ---- 主循环 ----
     def run(self, max_frames=None):
         from screens.main_menu import MainMenuScreen
-        self.switch(MainMenuScreen())
+        import os
+        if os.environ.get("FLAME_EDITOR_PROJECT"):
+            # 编辑器冒烟入口（Task 17 正式保留）：直接进编辑器页
+            from project_store import load_project
+            from screens.track_editor import TrackEditorScreen
+            self.switch(TrackEditorScreen(
+                load_project(os.environ["FLAME_EDITOR_PROJECT"])))
+        else:
+            self.switch(MainMenuScreen())
         self._frames_left = max_frames
         while True:
             # 帧率控制：垂直同步/无限制不限速（vsync 由交换间隔阻塞在 GPU 侧限帧），

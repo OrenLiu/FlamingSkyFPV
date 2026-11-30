@@ -148,3 +148,44 @@ def screen_angle(px, py, ax, ay) -> float:
 def quantize(v: float, step: float) -> float:
     """Ctrl 精准模式步进量化（移动 0.5m / 旋转 15° / 缩放 0.1）"""
     return round(v / step) * step
+
+
+def checkpoint_segments(c, cp_def, col) -> list:
+    """检查点轮廓线段（渲染系）：shape×size → toward 旋转 → +pos，闭合。
+    cp_def 缺失用默认矩形。返回扁平 7 分量/点 ×2 点/线列表。"""
+    shape = cp_def.shape if cp_def else [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+    q = glm.quat(*c.toward)
+    pts = [glm.vec3(*c.pos) + q * glm.vec3(x * c.size[0], y * c.size[1], 0.0)
+           for x, y in shape]
+    out = []
+    for i in range(len(pts)):
+        a, b = pts[i], pts[(i + 1) % len(pts)]
+        out += (a.x, a.y, a.z, *col, b.x, b.y, b.z, *col)
+    return out
+
+
+def obb_segments(center, half, quat, col) -> list:
+    """OBB 12 棱线段（选中高亮/占位线框共用）"""
+    cs = obb_corners(center, half, quat)
+    edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
+             (0, 4), (1, 5), (2, 6), (3, 7)]
+    out = []
+    for i, j in edges:
+        a, b = cs[i], cs[j]
+        out += (a.x, a.y, a.z, *col, b.x, b.y, b.z, *col)
+    return out
+
+
+def takeoff_segments(takeoff, selected) -> list:
+    """起飞标记：十字（1.2m）+ 朝向箭头（yaw，3m）；选中黄/未选白"""
+    x, y, z, yaw = takeoff
+    q = glm.angleAxis(glm.radians(yaw), glm.vec3(0, 1, 0))
+    col = (1.0, 0.9, 0.2, 1.0) if selected else (1, 1, 1, 0.9)
+    cx = [(-0.6, 0, 0), (0.6, 0, 0), (0, 0, -0.6), (0, 0, 0.6)]
+    ar = [(0, 0, 2.0), (0.3, 0, 1.4), (0, 0, 2.0), (-0.3, 0, 1.4)]
+    out = []
+    pts = [glm.vec3(x, y, z) + q * glm.vec3(*p) for p in cx + ar]
+    for a, b in [(0, 1), (2, 3), (4, 5), (6, 7)]:
+        out += (pts[a].x, pts[a].y, pts[a].z, *col,
+                pts[b].x, pts[b].y, pts[b].z, *col)
+    return out
