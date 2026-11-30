@@ -43,6 +43,22 @@ def _qmul_tuple(qd: glm.quat, q0: tuple) -> tuple:
     return (r.w, r.x, r.y, r.z)
 
 
+def snap3(o) -> tuple:
+    """变换三槽快照 (pos, 朝向, size)：参考图无 toward，第二槽存 yaw 度数
+    （与 _gizmo_pick 的 snap0 同约定）；commit_obj_transform 的 before 同构"""
+    return (tuple(o.pos),
+            float(o.yaw) if isinstance(o, ReferenceObj) else tuple(o.toward),
+            tuple(o.size))
+
+
+def _restore3(o, t) -> None:
+    """就地恢复 snap3 快照（参考图朝向落 yaw 字段，不造实例属性）"""
+    if isinstance(o, ReferenceObj):
+        o.pos, o.yaw, o.size = t[0], t[1], t[2]
+    else:
+        o.pos, o.toward, o.size = t
+
+
 class TrackEditorScreen(Screen):
     def __init__(self, proj: Project):
         self.proj = proj
@@ -210,6 +226,11 @@ class TrackEditorScreen(Screen):
             model.turn_quat(tuple(m.toward))
             model.size(*m.size)
 
+    def rebuild_textures(self, o):
+        """材质变更后重开该物件渲染实例（材质替换发生在 open_obj 层）"""
+        self._obj_models.pop(o.uid, None)
+        self.rebuild_render_models()
+
     # ---- 相机 ----
     def cam_quat_now(self):
         return cam_quat(self.cam_yaw, self.cam_pitch)
@@ -225,6 +246,11 @@ class TrackEditorScreen(Screen):
             return r
         w, h = pygame.display.get_surface().get_size()
         return (0, 0, w, h)
+
+    def project_point(self, point):
+        """世界点 → 屏幕（None=机后/视锥外）；供 UI 层共用"""
+        return project_marker(point, tuple(self.cam_pos), self.cam_quat_now(),
+                              soup3D.proj_fov, self.view_rect())
 
     # ---- 拾取 ----
     def _ray(self, px, py):
@@ -296,6 +322,15 @@ class TrackEditorScreen(Screen):
     # ---- 每帧 ----
     def update(self, dt: float):
         self.cam_apply()
+        # 框选拖拽中：每帧刷新矩形供 UI 背景层绘制（_finish_box 收尾清 None）
+        if self._drag is not None and self._drag[0] == "box":
+            x0, y0 = self._drag[1]
+            self.box_drag_rect = (x0, y0, *pygame.mouse.get_pos())
+
+    def render_ui(self):
+        # 惰性导入防环：editor_ui 顶层 import 本模块的常量与 snap3
+        from screens.editor_ui import draw_ui
+        draw_ui(self)
 
     def render_scene(self):
         if self._scene_model is None:
@@ -420,6 +455,14 @@ class TrackEditorScreen(Screen):
         for uid in list(self.selection):
             self.remove_uid(uid)
 
+    def reorder_checkpoint(self, i, j):
+        """检查点调序（撤销单元）；调序后 checkpoint 顺序=穿越顺序"""
+        cps = self.proj.checkpoints
+
+        def _swap():
+            cps[i], cps[j] = cps[j], cps[i]
+        self.undo.commit(self.proj, "调序", _swap)
+
     # ---- 剪贴板 ----
     def copy_selected(self):
         objs = [o for o in self.proj.models + self.proj.checkpoints
@@ -460,6 +503,27 @@ class TrackEditorScreen(Screen):
         if TAKEOFF_UID in self.selection:
             pts.append(glm.vec3(*self.proj.takeoff[:3]))
         return tuple(sum(pts) / len(pts)) if pts else (0.0, 0.0, 0.0)
+
+    # ---- 数值编辑撤销（UI 面板提交）----
+    def commit_obj_transform(self, o, before):
+        """数值输入改变换的撤销入栈：临时还原 before 拍快照，再还原现状。
+        before 为面板编辑前的 snap3 三槽（参考图 yaw 槽约定见 snap3——
+        简报裸 tuple(o.toward) 对参考图会 AttributeError，实现修正）"""
+        after = snap3(o)
+        _restore3(o, before)
+        state_before = project_state(self.proj)
+        _restore3(o, after)
+        self.undo.push("改参数", state_before, project_state(self.proj))
+        self.apply_transform(o)
+
+    def commit_takeoff(self, before_snap):
+        """起飞位姿数值编辑的撤销入栈（同 commit_obj_transform 快照法）；
+        before_snap 为编辑前的 takeoff 四元组"""
+        after = tuple(self.proj.takeoff)
+        self.proj.takeoff = tuple(before_snap)
+        state_before = project_state(self.proj)
+        self.proj.takeoff = after
+        self.undo.push("改起飞", state_before, project_state(self.proj))
 
     # ---- 事件路由（spec §4.6：want_capture 门控）----
     def handle_event(self, event):
@@ -516,6 +580,7 @@ class TrackEditorScreen(Screen):
         self._drag = ("box", pos)        # 待定：抬键时判点击/框选
 
     def _finish_box(self, pos):
+        self.box_drag_rect = None     # 框选收尾：矩形停绘
         x0, y0 = self._drag[1]
         if abs(pos[0] - x0) < 4 and abs(pos[1] - y0) < 4:
             self._drag = None

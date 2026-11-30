@@ -1,0 +1,325 @@
+"""赛道编辑器 imgui 面板（3.2）：工具栏/检查点列表/选中信息/物件栏/
+文件选择器/弹窗。状态全部在 TrackEditorScreen 上，本模块纯绘制+回调。
+FileDialog 与 draw_popups 分别在 Task 15/16 随接线加入本文件。"""
+import math
+
+import glm
+import imgui
+from ui_scale import u
+
+from project_store import import_asset   # Task 15 参考图导入接线用
+from screens.track_editor import TAKEOFF_UID, snap3
+
+
+def draw_ui(ed):
+    draw_toolbar(ed)
+    draw_cp_panel(ed)
+    draw_sel_panel(ed)
+    draw_object_bar(ed)
+    draw_cp_markers(ed)          # 序号/箭头屏幕标注（背景层）
+    if ed.box_drag_rect:         # 框选矩形（背景层，Task 11 记录）
+        _draw_box_rect(ed)
+
+
+def draw_toolbar(ed):
+    """顶部横条（spec §6）。"""
+    io = imgui.get_io()
+    imgui.set_next_window_position(0, 0)
+    imgui.set_next_window_size(io.display_size.x, u(44))
+    imgui.push_style_color(imgui.COLOR_WINDOW_BACKGROUND, 0.08, 0.08, 0.10, 0.9)
+    imgui.begin("##editor_toolbar",
+                flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_MOVE
+                | imgui.WINDOW_NO_RESIZE | imgui.WINDOW_NO_COLLAPSE)
+    # 保存/退出的完整流程（save()/request_quit()）在 Task 16 落地；此前
+    # 按 hasattr 门控，防点击即 AttributeError（简报前向引用，实现裁定）
+    if imgui.button("保存", u(72), u(30)) and hasattr(ed, "save"):
+        ed.save()
+    imgui.same_line()
+    if imgui.button("另存为…", u(88), u(30)):
+        ed.dialog = ("save_as", {"pid": ed.proj.pid, "name": ed.proj.name})
+    imgui.same_line()
+    if imgui.button("导出为赛道…", u(112), u(30)):
+        ed.dialog = ("export", {"tid": ed.proj.pid})
+    imgui.same_line()
+    if imgui.button("退出", u(64), u(30)) and hasattr(ed, "request_quit"):
+        ed.request_quit()
+    imgui.same_line(u(400))
+    imgui.text("检查点显示:")
+    imgui.same_line()
+    for mode, label in (("index", "序号"), ("arrow", "箭头")):
+        if ed.cp_display == mode:
+            imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
+        if imgui.button(label, u(56), u(28)):
+            ed.cp_display = mode
+        if ed.cp_display == mode:
+            imgui.pop_style_color(1)
+        imgui.same_line()
+    imgui.same_line(u(640))
+    imgui.text("手柄:")
+    imgui.same_line()
+    for mode, label in (("move", "移动"), ("rotate", "旋转"),
+                        ("scale", "缩放")):
+        if ed.gizmo == mode:
+            imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
+        if imgui.button(label, u(56), u(28)):
+            ed.gizmo = mode
+        if ed.gizmo == mode:
+            imgui.pop_style_color(1)
+        imgui.same_line()
+    imgui.same_line(u(900))
+    if imgui.button("添加参考图…", u(112), u(30)):
+        ed.dialog = ("file", {"purpose": "reference"})
+    imgui.end()
+    imgui.pop_style_color(1)
+
+
+def draw_cp_panel(ed):
+    """左上：检查点按穿越序列表（spec §6）——选中同步 / ▲▼ 调序。"""
+    imgui.set_next_window_position(0, u(52))
+    imgui.set_next_window_size(u(300), u(300))
+    imgui.begin("检查点",
+                flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
+    cps = ed.proj.checkpoints
+    for i, c in enumerate(cps):
+        selected = c.uid in ed.selection
+        if selected:
+            imgui.push_style_color(imgui.COLOR_BUTTON, 0.3, 0.45, 0.3, 1)
+        name = (ed.cp_defs[c.type].name if c.type in ed.cp_defs
+                else c.type)
+        if imgui.button(f"#{i + 1} {name}", u(226), u(26)):
+            ed.select_only(c.uid)
+        if selected:
+            imgui.pop_style_color(1)
+        imgui.same_line()
+        imgui.push_id(f"cp{i}")
+        if imgui.arrow_button("up", imgui.DIRECTION_UP) and i > 0:
+            ed.reorder_checkpoint(i, i - 1)
+        imgui.same_line()
+        if imgui.arrow_button("dn", imgui.DIRECTION_DOWN) and i < len(cps) - 1:
+            ed.reorder_checkpoint(i, i + 1)
+        imgui.pop_id()
+    imgui.end()
+
+
+def draw_sel_panel(ed):
+    """左下：选中物体信息（spec §6）。"""
+    imgui.set_next_window_position(0, u(360))
+    imgui.set_next_window_size(u(300), u(340))
+    imgui.begin("选中物体",
+                flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
+    objs = [o for o in ed.proj.models + ed.proj.checkpoints
+            + ed.proj.references if o.uid in ed.selection]
+    if not objs and TAKEOFF_UID not in ed.selection:
+        imgui.text("（未选中）")
+    elif len(objs) == 1:
+        _draw_single_obj(ed, objs[0])
+    elif objs:
+        # 多选分支（简报 else 会让“仅选起飞标记”落进“已选 0 件”——
+        # 实现裁定改为 elif，仅起飞标记时只显示下方位姿编辑）
+        imgui.text(f"已选 {len(objs)} 件（+起飞标记）"
+                   if TAKEOFF_UID in ed.selection else f"已选 {len(objs)} 件")
+        if imgui.button("删除所选", u(120), u(28)):
+            ed.delete_selected()
+        if imgui.button("复制所选", u(120), u(28)):
+            ed.copy_selected()
+    if TAKEOFF_UID in ed.selection and len(objs) <= 1:
+        tk = ed.proj.takeoff
+        # 数值编辑撤销：首帧 changed 记快照（ed.panel_before），widget 失焦
+        # (is_item_deactivated_after_edit) 时入栈——两事件不同帧，不可同帧判与
+        changed, v = imgui.input_float3("起飞位置", *tk[:3], format="%.2f")
+        if changed:
+            ed.panel_before.setdefault(("takeoff",), tuple(tk))
+            ed.proj.takeoff = (*v, tk[3])
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(("takeoff",), None)
+            if snap is not None:
+                ed.commit_takeoff(snap)
+        changed, yaw = imgui.input_float("起飞朝向°", tk[3], step=1.0)
+        if changed:
+            ed.panel_before.setdefault(("takeoff",), tuple(tk))
+            ed.proj.takeoff = (*tk[:3], yaw)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(("takeoff",), None)
+            if snap is not None:
+                ed.commit_takeoff(snap)
+    imgui.end()
+
+
+def _draw_single_obj(ed, o):
+    from project_store import ModelObj, CheckpointObj, ReferenceObj
+    if isinstance(o, ModelObj):
+        imgui.text(f"障碍模型：{o.type}")
+    elif isinstance(o, CheckpointObj):
+        imgui.text(f"检查点：{o.type}")
+    else:
+        imgui.text(f"参考图：{o.file}")
+    # 数值编辑撤销（三控件共用一份会话快照）：首帧 changed 记快照到
+    # ed.panel_before，widget 失焦（is_item_deactivated_after_edit）时入栈
+    # ——changed 与 deactivated 不同帧，不可同帧判与
+    key = ("obj", o.uid)
+    changed, v = imgui.input_float3("位置", *o.pos, format="%.2f")
+    if changed:
+        ed.panel_before.setdefault(key, snap3(o))
+        o.pos = tuple(v)
+        ed.apply_transform(o)
+    if imgui.is_item_deactivated_after_edit():
+        snap = ed.panel_before.pop(key, None)
+        if snap is not None:
+            ed.commit_obj_transform(o, snap)
+    # 姿态（欧拉度）：参考图无 toward（贴地，朝向走下方 yaw 控件），跳过
+    # （简报裸 glm.quat(*o.toward) 对参考图 AttributeError——实现修正）
+    if not isinstance(o, ReferenceObj):
+        q = glm.quat(*o.toward)
+        e = glm.degrees(glm.eulerAngles(q))       # (pitch, yaw, roll)
+        changed, ev = imgui.input_float3("姿态°", *e)
+        if changed:
+            ed.panel_before.setdefault(key, snap3(o))
+            qn = glm.quat(glm.radians(glm.vec3(*ev)))
+            o.toward = (qn.w, qn.x, qn.y, qn.z)
+            ed.apply_transform(o)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
+    # 姿态° 与尺寸/缩放：input_float3 无 step 形参（pyimgui 2.0 实测
+    # TypeError）——简报的 step=1.0/step=0.1 为无效关键字，实现裁定删去
+    n = 2 if isinstance(o, CheckpointObj) else 3
+    if isinstance(o, ReferenceObj):
+        changed, yaw = imgui.input_float("朝向°", o.yaw, step=1.0)
+        if changed:
+            o.yaw = yaw
+    else:
+        changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
+                                         *(o.size + (1.0,) * (3 - n))[:3],
+                                         format="%.2f")
+        if changed:
+            ed.panel_before.setdefault(key, snap3(o))
+            o.size = tuple(sv[:n])
+            ed.apply_transform(o)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
+    # 材质替换（模型）
+    if isinstance(o, ModelObj) and o.type in ed.barrier_defs:
+        _draw_texture_editor(ed, o)
+    # 生成器组卡片
+    if getattr(o, "gid", None):
+        _draw_generator_card(ed, o)
+
+
+def _draw_texture_editor(ed, o):
+    bd = ed.barrier_defs[o.type]
+    if not bd.holder:
+        return
+    imgui.separator()
+    imgui.text("材质替换")
+    for opt in bd.holder:
+        cur = o.texture.get(opt)
+        imgui.push_id(f"tex_{opt}")
+        col = cur if isinstance(cur, (list, tuple)) and len(cur) == 3 \
+            else [0.8, 0.8, 0.8]
+        changed, c = imgui.color_edit3(f"{opt}", *col)
+        if changed:
+            o.texture[opt] = list(c)
+        # 材质替换发生在模型打开层，需重开（不带 changed——失焦即重开）
+        if imgui.is_item_deactivated_after_edit():
+            ed.rebuild_textures(o)
+        if imgui.button("用图片…", u(88), u(24)):
+            ed.dialog = ("file", {"purpose": "texture",
+                                  "uid": o.uid, "opt": opt})
+        imgui.same_line()
+        if cur is not None and imgui.button("清除", u(56), u(24)):
+            ed.undo.commit(ed.proj, "清材质", lambda: o.texture.pop(opt, None))
+            ed.rebuild_textures(o)
+        imgui.pop_id()
+
+
+def _draw_generator_card(ed, o):
+    g = next((g for g in ed.proj.generators if g.gid == o.gid), None)
+    if g is None:
+        return
+    gd = next((x for x in ed.asset_gens if x.id == g.id), None)
+    imgui.separator()
+    imgui.text(f"生成器：{gd.name if gd else g.id}")
+    imgui.text(f"组 {g.gid}")
+    if imgui.button("编辑参数并重新生成…", u(180), u(28)):
+        ed.dialog = ("gen_params", {"gid": g.gid})
+
+
+def draw_object_bar(ed):
+    """右侧物件栏（spec §6）：生成器/基础模型/检查点三分区。"""
+    io = imgui.get_io()
+    imgui.set_next_window_position(io.display_size.x - u(260), u(52))
+    imgui.set_next_window_size(u(260), io.display_size.y - u(52))
+    imgui.begin("物件栏", flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
+    if ed.place is not None:
+        imgui.text("放置模式中：点击场景放置\nShift=连续 / 右键或 Esc 退出")
+        imgui.separator()
+    # 旗标必须关键字传：collapsing_header 位置第 2 形参是 visible，简报按
+    # 位传 TREE_NODE_DEFAULT_OPEN 会被当成 visible（返回二元组恒真，折叠失效）
+    if imgui.collapsing_header("生成器", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+        for g in ed.asset_gens:
+            if imgui.selectable(f"{g.name} ({g.id})",
+                                ed.place == ("gen", g.id))[0]:
+                ed.dialog = ("gen_params_new", {"gen_id": g.id})
+    if imgui.collapsing_header("基础模型", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+        for bd in sorted(ed.barrier_defs.values(), key=lambda b: b.name):
+            if imgui.selectable(f"{bd.name} ({bd.id})",
+                                ed.place == ("model", bd.id))[0]:
+                ed.place = ("model", bd.id)
+    if imgui.collapsing_header("检查点", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+        for cd in sorted(ed.cp_defs.values(), key=lambda c: c.name):
+            if imgui.selectable(f"{cd.name} ({cd.id})",
+                                ed.place == ("checkpoint", cd.id))[0]:
+                ed.place = ("checkpoint", cd.id)
+    # 无效资产：禁用态提示（spec §8——不可选但可见）
+    for name in ed.invalid_barrier_names:
+        imgui.text_disabled(f"[损坏] {name}")
+    for name in ed.invalid_cp_names:
+        imgui.text_disabled(f"[损坏] {name}")
+    for name in ed.invalid_gen_ids:
+        imgui.text_disabled(f"[损坏] {name}")
+    imgui.end()
+
+
+def draw_cp_markers(ed):
+    """检查点序号/箭头：投影中心 → imgui 背景层（spec §5）。"""
+    dl = imgui.get_background_draw_list()
+    for i, c in enumerate(ed.proj.checkpoints):
+        cd = ed.cp_defs.get(c.type)
+        shape = cd.shape if cd else [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+        qq = glm.quat(*c.toward)
+        cx = (min(x for x, _ in shape) + max(x for x, _ in shape)) \
+            * c.size[0] / 2
+        cy = (min(y for _, y in shape) + max(y for _, y in shape)) \
+            * c.size[1] / 2
+        ctr = glm.vec3(*c.pos) + qq * glm.vec3(cx, cy, 0)
+        xy = ed.project_point((ctr.x, ctr.y, ctr.z))
+        if xy is None:
+            continue
+        x, y = xy
+        if ed.cp_display == "index":
+            dl.add_circle(x, y, u(14), imgui.get_color_u32_rgba(
+                0.2, 0.9, 0.9, 0.9), num_segments=24, thickness=u(1.5))
+            dl.add_text(x - u(5), y - u(9), imgui.get_color_u32_rgba(
+                1, 1, 1, 0.95), str(i + 1))
+        else:                              # arrow：门法线方向屏幕箭头
+            fwd = qq * glm.vec3(0, 0, 1)
+            tip = ed.project_point((ctr.x + fwd.x, ctr.y + fwd.y,
+                                    ctr.z + fwd.z))
+            if tip is not None:
+                ang = math.atan2(tip[1] - y, tip[0] - x)
+                for off, ln in ((0, u(16)), (2.6, u(9)), (-2.6, u(9))):
+                    tx = x + math.cos(ang + off) * ln
+                    ty = y + math.sin(ang + off) * ln
+                    dl.add_line(x, y, tx, ty, imgui.get_color_u32_rgba(
+                        0.2, 0.9, 0.9, 0.9), u(2))
+
+
+def _draw_box_rect(ed):
+    x0, y0, x1, y1 = ed.box_drag_rect
+    dl = imgui.get_background_draw_list()
+    col = imgui.get_color_u32_rgba(0.3, 0.8, 1.0, 0.6)
+    dl.add_rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1),
+                col, thickness=u(1))
