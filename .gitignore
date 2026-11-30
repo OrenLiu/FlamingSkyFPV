@@ -34,3 +34,4 @@ build/
 dist/
 *.spec
 flight_rec.jsonl
+project/

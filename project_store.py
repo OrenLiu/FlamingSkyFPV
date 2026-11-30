@@ -1,0 +1,172 @@
+"""工程文件存取（3.2 赛道编辑器）：project/{id}/config.json 读写与数据模型。
+
+纯逻辑模块：仅标准库，不 import 渲染/UI/glm。坐标一律渲染系原值存取
+（Y-up、四元数 (w,x,y,z)），换算只在消费端——与 track_loader 分工。
+工程 config 是 track config 的超集：多 generators[]（生成器组）、
+references[]（参考图）、条目 gid（生成器组归属，序列化字段）。
+uid 为运行时选择标识，永不序列化。"""
+import copy
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class GenGroup:
+    """生成器组：gid=组标识（工程内唯一），id=barrier/generators 下生成器"""
+    gid: str
+    id: str
+    params: dict = field(default_factory=dict)
+
+
+@dataclass
+class ModelObj:
+    type: str
+    pos: tuple = (0.0, 0.0, 0.0)              # 渲染系
+    toward: tuple = (1.0, 0.0, 0.0, 0.0)      # (w,x,y,z)
+    size: tuple = (1.0, 1.0, 1.0)             # 逐轴倍数
+    texture: dict = field(default_factory=dict)  # {选项名: [r,g,b]|文件名}
+    gid: str = None
+    uid: int = None
+
+
+@dataclass
+class CheckpointObj:
+    type: str
+    pos: tuple = (0.0, 0.0, 0.0)
+    toward: tuple = (1.0, 0.0, 0.0, 0.0)
+    size: tuple = (1.0, 1.0)                  # shape 的 x/y 倍数（2 分量）
+    gid: str = None
+    uid: int = None
+
+
+@dataclass
+class ReferenceObj:
+    file: str                # 工程目录内文件名
+    pos: tuple = (0.0, 0.0, 0.0)              # 平面中心（贴地）
+    yaw: float = 0.0
+    size: tuple = (10.0, 10.0)                # 世界尺寸（米）
+    opacity: float = 0.5
+    top: bool = True                          # True=最上层（关深度测试）
+    uid: int = None
+
+
+@dataclass
+class Project:
+    pid: str
+    name: str
+    scene: str
+    takeoff: tuple = (0.0, 2.0, 0.0, 0.0)     # (x,y,z,yaw°)
+    start_is_end: bool = False
+    generators: list = field(default_factory=list)
+    models: list = field(default_factory=list)
+    checkpoints: list = field(default_factory=list)
+    references: list = field(default_factory=list)
+
+
+def _vec(v, n, what) -> tuple:
+    out = tuple(float(x) for x in v)
+    if len(out) != n:
+        raise ValueError(f"{what} 需要 {n} 分量: {v}")
+    return out
+
+
+def parse_model_entry(e: dict) -> ModelObj:
+    """dict → ModelObj（生成器输出与 config 共用入口）；非法抛 ValueError"""
+    if "type" not in e:
+        raise ValueError("模型条目缺 type")
+    tex = {}
+    for k, v in dict(e.get("texture", {})).items():
+        tex[str(k)] = ([float(c) for c in v] if isinstance(v, (list, tuple))
+                       else str(v))
+    return ModelObj(type=str(e["type"]),
+                    pos=_vec(e["pos"], 3, "pos") if "pos" in e else (0.0,) * 3,
+                    toward=_vec(e.get("toward", (1, 0, 0, 0)), 4, "toward"),
+                    size=_vec(e.get("size", (1, 1, 1)), 3, "size"),
+                    texture=tex, gid=e.get("gid"))
+
+
+def parse_checkpoint_entry(e: dict) -> CheckpointObj:
+    if "type" not in e:
+        raise ValueError("检查点条目缺 type")
+    return CheckpointObj(type=str(e["type"]),
+                         pos=_vec(e["pos"], 3, "pos") if "pos" in e else (0.0,) * 3,
+                         toward=_vec(e.get("toward", (1, 0, 0, 0)), 4, "toward"),
+                         size=_vec(e.get("size", (1, 1)), 2, "size"),
+                         gid=e.get("gid"))
+
+
+def _parse_reference(e: dict) -> ReferenceObj:
+    if "file" not in e:
+        raise ValueError("参考图条目缺 file")
+    return ReferenceObj(file=str(e["file"]),
+                        pos=_vec(e["pos"], 3, "pos") if "pos" in e else (0.0,) * 3,
+                        yaw=float(e.get("yaw", 0.0)),
+                        size=_vec(e.get("size", (10, 10)), 2, "size"),
+                        opacity=float(e.get("opacity", 0.5)),
+                        top=bool(e.get("top", True)))
+
+
+def model_entry(m: ModelObj) -> dict:
+    e = {"type": m.type, "pos": list(m.pos), "toward": list(m.toward),
+         "size": list(m.size)}
+    if m.texture:
+        e["texture"] = m.texture
+    if m.gid is not None:
+        e["gid"] = m.gid
+    return e
+
+
+def checkpoint_entry(c: CheckpointObj) -> dict:
+    e = {"type": c.type, "pos": list(c.pos), "toward": list(c.toward),
+         "size": list(c.size)}
+    if c.gid is not None:
+        e["gid"] = c.gid
+    return e
+
+
+def _reference_entry(r: ReferenceObj) -> dict:
+    return {"file": r.file, "pos": list(r.pos), "yaw": r.yaw,
+            "size": list(r.size), "opacity": r.opacity, "top": r.top}
+
+
+def load_project(pid: str, root="project") -> Project:
+    path = Path(root) / pid / "config.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    proj = Project(pid=pid, name=str(data["name"]), scene=str(data["scene"]),
+                   takeoff=_vec(data.get("takeoff", (0, 2, 0, 0)), 4, "takeoff"),
+                   start_is_end=bool(data.get("start_is_end", False)),
+                   generators=[GenGroup(gid=str(g["gid"]), id=str(g["id"]),
+                                        params=dict(g.get("params", {})))
+                               for g in data.get("generators", [])],
+                   models=[parse_model_entry(e) for e in data.get("models", [])],
+                   checkpoints=[parse_checkpoint_entry(e)
+                                for e in data.get("checkpoint", [])],
+                   references=[_parse_reference(e)
+                               for e in data.get("references", [])])
+    gids = {g.gid for g in proj.generators}
+    for o in proj.models + proj.checkpoints:
+        if o.gid is not None and o.gid not in gids:
+            raise ValueError(f"条目引用不存在的生成器组: {o.gid}")
+    return proj
+
+
+def save_project(proj: Project, root="project") -> None:
+    """原子写：先 .tmp 后 replace（崩溃不留半档）"""
+    data = {"name": proj.name, "scene": proj.scene,
+            "takeoff": list(proj.takeoff),
+            "start_is_end": proj.start_is_end,
+            "generators": [{"gid": g.gid, "id": g.id, "params": g.params}
+                           for g in proj.generators],
+            "models": [model_entry(m) for m in proj.models],
+            "checkpoint": [checkpoint_entry(c) for c in proj.checkpoints],
+            "references": [_reference_entry(r) for r in proj.references]}
+    d = Path(root) / proj.pid
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / "config.json.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(d / "config.json")
