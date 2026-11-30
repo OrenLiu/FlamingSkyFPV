@@ -522,8 +522,9 @@ def test_export_track_roundtrip(tmp_path):
     _mk_scene(tmp_path)
     proj = Project(pid="p1", name="导出赛道", scene="sc")
     proj.models.append(ModelObj(type="cube", pos=(1, 0, 2), size=(2, 2, 2),
-                                texture={"body": "tex_0.png"}))
-    proj.checkpoints.append(CheckpointObj(type="rectangle", pos=(0, 2, 0)))
+                                texture={"body": "tex_0.png"}, gid="g1"))
+    proj.checkpoints.append(CheckpointObj(type="rectangle", pos=(0, 2, 0),
+                                          gid="g1"))
     save_project(proj, root=tmp_path / "project")   # 建工程目录
     (tmp_path / "project" / "p1" / "tex_0.png").write_bytes(b"\x89PNGTEX")
     dest = export_track(proj, "trk1", track_root=tmp_path / "track",
