@@ -26,6 +26,7 @@ import bootstrap
 from osd_font import (parse_mcm, bake_atlas, free_atlas,
                       MAX7456_FORMAT, ATLAS_COLS)
 from ui_scale import u
+from static_render import render_static
 
 log = logging.getLogger(__name__)
 
@@ -764,18 +765,10 @@ class FlightScreen(Screen):
         self._ch = ch   # HUD 用
 
     def render_scene(self):
-        """逐帧直渲场景模型与赛道障碍物（spike：显示列表路径失效；用
-        rend_cached：静态模型顶点拆分与 VAO/VBO 仅首次建立）"""
+        """逐帧直渲场景模型与赛道障碍物（抽取至 static_render 共用编辑器）"""
         if self.stage != "flying" or self._model is None:
             return
-        for model in [self._model] + self._barriers:
-            for face in model.faces:
-                surface = face.surface
-                if surface.is_dirty():
-                    surface.update()
-                surface.use()
-                surface.rend_cached(face.mode, face.vertex)
-                surface.unuse()
+        render_static([self._model] + self._barriers)
 
     # ---- UI ----
     def render_ui(self):
