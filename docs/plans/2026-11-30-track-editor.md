@@ -353,6 +353,7 @@ def test_create_rejects_bad_pid(tmp_path):
     for pid in ("a/b", "..", "", "a.b"):
         with pytest.raises(ValueError):
             create_project(pid, "x", "sc", root=tmp_path)
+    create_project("good", "x", "sc", root=tmp_path)
     with pytest.raises(FileExistsError):
         create_project("good", "x", "sc", root=tmp_path)   # 已存在
 
