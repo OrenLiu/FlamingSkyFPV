@@ -1484,11 +1484,14 @@ from OpenGL.GL import (glActiveTexture, glAttachShader, glBindBuffer,
                        glGenTextures, glGenVertexArrays, glGetUniformLocation,
                        glLineWidth, glLinkProgram, glShaderSource,
                        glTexImage2D, glTexParameteri, glUniform1f,
-                       glUniformMatrix4fv, glUseProgram, glVertexAttribPointer,
+                       glGetProgramInfoLog, glGetProgramiv, glGetShaderInfoLog,
+                       glGetShaderiv, glUniformMatrix4fv, glUseProgram,
+                       glVertexAttribPointer,
                        GL_ARRAY_BUFFER, GL_BLEND, GL_DEPTH_TEST,
                        GL_DYNAMIC_DRAW, GL_FALSE, GL_FLOAT, GL_LINES,
                        GL_LINEAR, GL_ONE_MINUS_SRC_ALPHA, GL_RGBA, GL_SRC_ALPHA,
-                       GL_STATIC_DRAW, GL_TEXTURE0, GL_TEXTURE_2D,
+                       GL_COMPILE_STATUS, GL_LINK_STATUS, GL_STATIC_DRAW,
+                       GL_TEXTURE0, GL_TEXTURE_2D,
                        GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
                        GL_TRIANGLES, GL_UNSIGNED_BYTE, GL_VERTEX_SHADER,
                        GL_FRAGMENT_SHADER)
@@ -1524,17 +1527,28 @@ void main() {
 
 
 def _compile(vs_src: str, fs_src: str) -> int:
-    """编译链接着色器程序；失败抛 RuntimeError（调用方弹窗/日志）"""
+    """编译链接着色器程序；编译/链接失败抛 RuntimeError（含 InfoLog，
+    调用方弹窗/日志）——GL 编译失败不置错误位，必须显式查状态防静默坏程序"""
+    def _check_shader(sh, what):
+        ok = glGetShaderiv(sh, GL_COMPILE_STATUS)
+        if not ok:
+            log_txt = glGetShaderInfoLog(sh)
+            raise RuntimeError(f"{what} 编译失败:\n{log_txt}")
+
     vs = glCreateShader(GL_VERTEX_SHADER)
     glShaderSource(vs, vs_src)
     glCompileShader(vs)
+    _check_shader(vs, "顶点着色器")
     fs = glCreateShader(GL_FRAGMENT_SHADER)
     glShaderSource(fs, fs_src)
     glCompileShader(fs)
+    _check_shader(fs, "片段着色器")
     prog = glCreateProgram()
     glAttachShader(prog, vs)
     glAttachShader(prog, fs)
     glLinkProgram(prog)
+    if not glGetProgramiv(prog, GL_LINK_STATUS):
+        raise RuntimeError(f"程序链接失败:\n{glGetProgramInfoLog(prog)}")
     glDeleteShader(vs)
     glDeleteShader(fs)
     return prog
