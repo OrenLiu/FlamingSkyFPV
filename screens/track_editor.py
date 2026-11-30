@@ -24,7 +24,7 @@ from editor.picking import (axis_drag_t, axis_screen_hit, cam_quat,
                             ray_triangles, screen_angle, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
 from project_store import (CheckpointObj, GenGroup, ModelObj, Project,
-                           ReferenceObj)
+                           ReferenceObj, import_asset)
 from race import project_marker
 from scene_loader import list_scenes
 from static_render import render_static
@@ -426,6 +426,26 @@ class TrackEditorScreen(Screen):
             self.rebuild_render_models()
         self.undo.commit(self.proj, f"放置{type_id}", _add)
         return obj
+
+    def add_reference(self, path) -> "str | None":
+        """添加参考图（Task 15）：拷入工程目录、按图像纵横比定世界尺寸
+        （宽 10m）、放在相机视线落点（无交点则原点上方 0.1m）。撤销单元。"""
+        name = import_asset(path, self.proj.pid, "ref")
+        try:
+            import imageio.v2 as imageio
+            w, h = imageio.imread(path).shape[:2][::-1]   # (高,宽)→(宽,高)
+        except Exception:            # 非图片/读失败：退 1:1 方块（宽仍 10m）
+            w, h = 1, 1
+        hit = self.ground_hit(*pygame.mouse.get_pos())
+        pos = hit if hit else (0.0, 0.1, 0.0)
+        r = ReferenceObj(file=name, pos=pos, yaw=0.0,
+                         size=(10.0, 10.0 * h / max(w, 1)), opacity=0.5,
+                         top=True)
+        r.uid = next(self._uid_seq)
+        self.undo.commit(self.proj, "加参考图",
+                         lambda: self.proj.references.append(r))
+        self.select_only(r.uid)
+        return None
 
     def remove_uid(self, uid):
         """删除单个 uid 的物件并弃渲染实例；撤销单元。

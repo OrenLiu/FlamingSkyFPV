@@ -1,6 +1,6 @@
 """赛道编辑器 imgui 面板（3.2）：工具栏/检查点列表/选中信息/物件栏/
 文件选择器/弹窗。状态全部在 TrackEditorScreen 上，本模块纯绘制+回调。
-FileDialog 与 draw_popups 分别在 Task 15/16 随接线加入本文件。"""
+FileDialog 已随 Task 15 加入；draw_popups（保存/导出/错误弹窗）在 Task 16。"""
 import math
 
 import glm
@@ -21,13 +21,14 @@ def draw_ui(ed):
     if ed.box_drag_rect:         # 框选矩形（背景层，Task 11 记录）
         _draw_box_rect(ed)
     draw_gen_dialog(ed)          # 生成器参数表单弹窗（Task 14）
+    draw_file_dialog(ed)         # 文件选择器（参考图/贴图选图，Task 15）
 
 
 def draw_toolbar(ed):
     """顶部横条（spec §6）。"""
     io = imgui.get_io()
     imgui.set_next_window_position(0, 0)
-    imgui.set_next_window_size(io.display_size.x, u(44))
+    imgui.set_next_window_size(io.display_size.x, u(76))
     imgui.push_style_color(imgui.COLOR_WINDOW_BACKGROUND, 0.08, 0.08, 0.10, 0.9)
     imgui.begin("##editor_toolbar",
                 flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_MOVE
@@ -75,6 +76,31 @@ def draw_toolbar(ed):
     imgui.same_line(u(900))
     if imgui.button("添加参考图…", u(112), u(30)):
         ed.dialog = ("file", {"purpose": "reference"})
+    # 第二行：参考图透明度滑条 + 覆盖方式切换（spec §6）。作用域=选中的
+    # 参考图，未选参考图时作用于全部；无参考图时控件无效果。
+    # x 起点 u(400)（简报为 u(8)）：检查点面板占 (0,u(52)) 宽 u(300)，第二
+    # 行 y=u(44) 从最左起会被该面板盖住大半——实现裁定右移与「检查点显示:」
+    # 列对齐；滑条默认宽=窗口内容宽（全屏），会把覆盖按钮挤出屏幕，push_
+    # item_width 限宽（drone_params 同款手法）
+    refs = ed.proj.references
+    target = [r for r in refs if r.uid in ed.selection]
+    scope = target if target else refs
+    imgui.set_cursor_pos((u(400), u(44)))
+    imgui.text("参考图透明度")
+    imgui.same_line()
+    imgui.push_item_width(u(200))
+    changed, op = imgui.slider_float("##refop",
+                                     scope[0].opacity if scope else 0.5,
+                                     0.0, 1.0, "%.2f")
+    imgui.pop_item_width()
+    if changed and scope:
+        for r in scope:
+            r.opacity = op
+    imgui.same_line()
+    if imgui.button("覆盖:最上层" if (scope and scope[0].top)
+                    else "覆盖:可遮挡", u(120), u(28)):
+        for r in scope:
+            r.top = not r.top
     imgui.end()
     imgui.pop_style_color(1)
 
@@ -411,3 +437,77 @@ def _draw_box_rect(ed):
     col = imgui.get_color_u32_rgba(0.3, 0.8, 1.0, 0.6)
     dl.add_rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1),
                 col, thickness=u(1))
+
+
+class FileDialog:
+    """简易文件选择器（spec §6）：目录浏览 + 图片过滤（参考图/贴图共用）。"""
+
+    IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+
+    def __init__(self, payload):
+        import pathlib
+        self.payload = payload           # {"purpose": "reference"/"texture", ...}
+        self.dir = pathlib.Path.home()
+        self.picked = None               # 已点选的图片（确定前可再换）
+
+    def draw(self, ed) -> "str | None":
+        """每帧绘制；返回确认的绝对路径（未确认/取消返回 None）。
+        自管理生命周期：取消时把 ed.dialog 复位（弹窗随实例消亡自动收起）。"""
+        imgui.open_popup("选择图片")
+        opened = imgui.begin_popup_modal(
+            "选择图片", flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]
+        if not opened:
+            ed.dialog = None
+            return None
+        imgui.text(str(self.dir))
+        try:
+            entries = sorted(self.dir.iterdir(),
+                             key=lambda p: (p.is_file(), p.name.lower()))
+        except OSError:                  # 目录不可读（权限/挂载失效）容错
+            entries = []
+        shown = 0
+        for p in entries:
+            if shown >= 400:             # 超大目录截断防卡
+                break
+            if p.is_dir():
+                shown += 1               # 目录也计入截断额度（简报仅在点入时
+                if imgui.selectable(f"[目录] {p.name}")[0]:   # 计数，与文件
+                    self.dir = p         # 分支不对称——实现裁定统一）
+            elif p.suffix.lower() in self.IMG_EXT:
+                shown += 1
+                if imgui.selectable(p.name)[0]:
+                    self.picked = p
+        if imgui.button("上级", u(80), u(28)):
+            self.dir = self.dir.parent
+        imgui.same_line()
+        # 短路：未选图片时不绘制「确定」（不存在可确认的对象）
+        ok = bool(self.picked) and imgui.button("确定", u(80), u(28))
+        imgui.same_line()
+        if imgui.button("取消", u(80), u(28)):
+            imgui.end_popup()
+            ed.dialog = None
+            return None
+        imgui.end_popup()
+        return str(self.picked) if ok else None
+
+
+def draw_file_dialog(ed):
+    """文件选择器接线：ed.filedlg 常驻实例（dialog 为 ("file",...) 时创建）。
+    确认后按 payload.purpose 分派：reference→加参考图；texture→贴图替换。"""
+    if isinstance(ed.dialog, tuple) and ed.dialog[0] == "file":
+        if not isinstance(getattr(ed, "filedlg", None), FileDialog):
+            ed.filedlg = FileDialog(ed.dialog[1])
+        picked = ed.filedlg.draw(ed)
+        if picked is not None:
+            payload = ed.dialog[1]
+            ed.dialog = None
+            ed.filedlg = None
+            if payload.get("purpose") == "reference":
+                ed.add_reference(picked)
+            else:                        # texture：贴图替换选图
+                o = next((x for x in ed.proj.models
+                          if x.uid == payload.get("uid")), None)
+                if o is not None:
+                    name = import_asset(picked, ed.proj.pid, "tex")
+                    o.texture[payload["opt"]] = name
+                    ed.rebuild_textures(o)
