@@ -47,11 +47,14 @@ def draw_toolbar(ed):
     imgui.text("检查点显示:")
     imgui.same_line()
     for mode, label in (("index", "序号"), ("arrow", "箭头")):
-        if ed.cp_display == mode:
+        # active 进按钮前捕获：点击当帧状态翻转，push/pop 若分别判
+        # 前后状态会失衡（点非活动按钮：不 push 却 pop → 空栈断言崩溃）
+        active = ed.cp_display == mode
+        if active:
             imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
         if imgui.button(label, u(56), u(28)):
             ed.cp_display = mode
-        if ed.cp_display == mode:
+        if active:
             imgui.pop_style_color(1)
         imgui.same_line()
     imgui.same_line(u(640))
@@ -59,11 +62,12 @@ def draw_toolbar(ed):
     imgui.same_line()
     for mode, label in (("move", "移动"), ("rotate", "旋转"),
                         ("scale", "缩放")):
-        if ed.gizmo == mode:
+        active = ed.gizmo == mode     # 同上：点击当帧不失衡
+        if active:
             imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
         if imgui.button(label, u(56), u(28)):
             ed.gizmo = mode
-        if ed.gizmo == mode:
+        if active:
             imgui.pop_style_color(1)
         imgui.same_line()
     imgui.same_line(u(900))
@@ -187,7 +191,13 @@ def _draw_single_obj(ed, o):
     if isinstance(o, ReferenceObj):
         changed, yaw = imgui.input_float("朝向°", o.yaw, step=1.0)
         if changed:
+            # 与其他控件同款撤销：快照 yaw 在 toward 槽（snap3 约定）
+            ed.panel_before.setdefault(key, snap3(o))
             o.yaw = yaw
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
     else:
         changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
                                          *(o.size + (1.0,) * (3 - n))[:3],
