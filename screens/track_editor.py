@@ -3,21 +3,25 @@
 职责：场景加载（无物理）、编辑器自由相机、3D 交互事件路由、覆盖层渲染
 （检查点轮廓/序号/箭头、选中 OBB、起飞标记、手柄、参考图）、undo 接线。
 UI 面板绘制在 screens/editor_ui.py（状态在本类上）。"""
+import copy
 import itertools
 import logging
 from pathlib import Path
 
 import glm
+import imgui
 import pygame
 import soup3D
 from ui_scale import u
 
 from editor.commands import UndoStack, project_state
 from editor.generators import list_generators
-from editor.picking import (cam_quat, checkpoint_segments, obb_segments,
-                            parse_obj_triangles, ray_obb, ray_triangles,
+from editor.picking import (cam_quat, checkpoint_segments, obb_corners,
+                            obb_segments, parse_obj_triangles, ray_obb,
+                            ray_triangles, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
-from project_store import CheckpointObj, ModelObj, Project
+from project_store import CheckpointObj, ModelObj, Project, ReferenceObj
+from race import project_marker
 from scene_loader import list_scenes
 from static_render import render_static
 from track_loader import load_barrier_model, load_checkpoint_def
@@ -337,3 +341,254 @@ class TrackEditorScreen(Screen):
         segs += takeoff_segments(self.proj.takeoff, TAKEOFF_UID in self.selection)
         if self._lines is not None and segs:
             self._lines.draw(segs, view, proj, width=u(1))
+
+    # ---- 选择 ----
+    def _uid_obj(self, uid):
+        """uid → 物件（或 takeoff 标记；返回 None 表示无）"""
+        for o in (self.proj.models + self.proj.checkpoints
+                  + self.proj.references):
+            if o.uid == uid:
+                return o
+        return "takeoff" if uid == TAKEOFF_UID else None
+
+    def select_only(self, uid):
+        self.selection = {uid} if uid is not None else set()
+
+    def toggle_select(self, uid):
+        if uid is None:
+            return
+        (self.selection.discard if uid in self.selection
+         else self.selection.add)(uid)
+
+    def clear_selection(self):
+        self.selection.clear()
+
+    # ---- 增删 ----
+    def add_object(self, kind, type_id, pos):
+        """放置物件（kind: "model"/"checkpoint"）；返回新物件。撤销单元。"""
+        if kind == "model":
+            obj = ModelObj(type=type_id, pos=tuple(pos))
+            tgt = self.proj.models
+        else:
+            obj = CheckpointObj(type=type_id, pos=tuple(pos))
+            tgt = self.proj.checkpoints
+        obj.uid = next(self._uid_seq)
+
+        def _add():
+            tgt.append(obj)
+            self.rebuild_render_models()
+        self.undo.commit(self.proj, f"放置{type_id}", _add)
+        return obj
+
+    def remove_uid(self, uid):
+        """删除单个 uid 的物件并弃渲染实例；撤销单元。
+        参考图无 gid 字段——getattr 取值防 AttributeError（实现修正）。"""
+        o = self._uid_obj(uid)
+        if not isinstance(o, (ModelObj, CheckpointObj, ReferenceObj)):
+            return
+        gid = getattr(o, "gid", None)     # ReferenceObj 无 gid
+
+        def _rm():
+            for lst in (self.proj.models, self.proj.checkpoints,
+                        self.proj.references):
+                if o in lst:
+                    lst.remove(o)
+            if gid is not None and not any(
+                    x.gid == gid for x in self.proj.models
+                    + self.proj.checkpoints):
+                self.proj.generators = [g for g in self.proj.generators
+                                        if g.gid != gid]   # 组空则清参数
+            self._obj_models.pop(uid, None)
+            q = self._quads.pop(uid, None)
+            if q:
+                q.dispose()
+            self.selection.discard(uid)
+            self.rebuild_render_models()
+        self.undo.commit(self.proj, "删除物件", _rm)
+
+    def delete_selected(self):
+        for uid in list(self.selection):
+            self.remove_uid(uid)
+
+    # ---- 剪贴板 ----
+    def copy_selected(self):
+        objs = [o for o in self.proj.models + self.proj.checkpoints
+                if o.uid in self.selection]
+        if not objs:
+            return
+        self._clipboard = (copy.deepcopy(objs), self._selection_center())
+        self._paste_count = 0
+
+    def paste(self, ground):
+        """粘贴：ground=鼠标地面交点（保持复制锚点相对偏移），None 则
+        原位 +X 偏移 1m/份。拷贝件剥离 gid（独立物件，spec §4.4）"""
+        if not self._clipboard:
+            return
+        objs, anchor = self._clipboard
+        self._paste_count += 1
+        base = glm.vec3(*ground) if ground else (
+            glm.vec3(*anchor) + glm.vec3(self._paste_count, 0, 0))
+        new_objs = []
+
+        def _mk():
+            for o in objs:
+                n = copy.deepcopy(o)
+                n.uid = next(self._uid_seq)
+                n.gid = None
+                n.pos = tuple(glm.vec3(*o.pos) - glm.vec3(*anchor) + base)
+                new_objs.append(n)
+                (self.proj.models if isinstance(o, ModelObj)
+                 else self.proj.checkpoints).append(n)
+            self.rebuild_render_models()
+        self.undo.commit(self.proj, "粘贴", _mk)
+        self.selection = {o.uid for o in new_objs}
+
+    def _selection_center(self) -> tuple:
+        pts = [glm.vec3(*o.pos) for o in
+               (self.proj.models + self.proj.checkpoints
+                + self.proj.references) if o.uid in self.selection]
+        if TAKEOFF_UID in self.selection:
+            pts.append(glm.vec3(*self.proj.takeoff[:3]))
+        return tuple(sum(pts) / len(pts)) if pts else (0.0, 0.0, 0.0)
+
+    # ---- 事件路由（spec §4.6：want_capture 门控）----
+    def handle_event(self, event):
+        io = imgui.get_io()
+        if event.type == pygame.MOUSEWHEEL:
+            if io.want_capture_mouse:
+                return
+            # 沿视线前后（每格 2m；event.y=±1）
+            q = self.cam_quat_now()
+            fwd = q * glm.vec3(0, 0, -1)
+            self.cam_pos += fwd * (event.y * 2.0)
+        elif event.type == pygame.MOUSEBUTTONDOWN:
+            if io.want_capture_mouse:
+                return
+            if event.button == 2:        # 中键：旋转（Shift=平移）
+                shift = (pygame.key.get_pressed()[pygame.K_LSHIFT]
+                         or pygame.key.get_pressed()[pygame.K_RSHIFT])
+                self._drag = ("pan" if shift else "cam"), event.pos
+            elif event.button == 1:      # 左键：放置/拾取/框选起点
+                self._on_left_down(event.pos)
+            elif event.button == 3 and self.place is not None:
+                self.place = None        # 右键退出放置模式
+        elif event.type == pygame.MOUSEMOTION:
+            if self._drag is not None:
+                self._on_drag_motion(event.pos, event.rel)
+        elif event.type == pygame.MOUSEBUTTONUP:
+            if event.button == 2 and self._drag and self._drag[0] in ("cam", "pan"):
+                self._drag = None
+            elif event.button == 1 and self._drag and self._drag[0] == "box":
+                self._finish_box(event.pos)
+        elif event.type == pygame.KEYDOWN:
+            if io.want_capture_keyboard:
+                return
+            self._on_key(event)
+
+    def _on_left_down(self, pos):
+        if self.place is not None:
+            g = self.ground_hit(*pos)
+            if g is not None:
+                kind, type_id = self.place
+                obj = self.add_object(kind, type_id, g)
+                self.select_only(obj.uid)
+                shift = pygame.key.get_pressed()[pygame.K_LSHIFT]
+                if not shift:
+                    self.place = None    # Shift 按住 → 连续放置
+            return
+        if self._gizmo_pick(pos) is not None:      # Task 12 实现
+            return
+        self._drag = ("box", pos)        # 待定：抬键时判点击/框选
+
+    def _finish_box(self, pos):
+        x0, y0 = self._drag[1]
+        if abs(pos[0] - x0) < 4 and abs(pos[1] - y0) < 4:
+            self._drag = None
+            uid = self.pick_uid(*pos)
+            if pygame.key.get_pressed()[pygame.K_LCTRL]:
+                self.toggle_select(uid)  # Ctrl 点选加减
+            else:
+                self.select_only(uid)
+            return
+        self._drag = None
+        self._box_select((x0, y0), pos)
+
+    def _box_select(self, p0, p1):
+        """屏幕矩形框选：物件包围盒投影矩形与框选矩形相交即选中"""
+        rect = (min(p0[0], p1[0]), min(p0[1], p1[1]),
+                abs(p1[0] - p0[0]), abs(p1[1] - p0[1]))
+        q = self.cam_quat_now()
+        for o in (self.proj.models + self.proj.checkpoints
+                  + self.proj.references):
+            c, h, qq = self._obj_obb(o)
+            corners = [project_marker((p.x, p.y, p.z), tuple(self.cam_pos),
+                                      q, soup3D.proj_fov, self.view_rect())
+                       for p in obb_corners(c, h, qq)]
+            pts = [p for p in corners if p is not None]
+            if len(pts) < 4:             # 部分视锥外：保守跳过
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if screen_rect_overlap(rect, (min(xs), min(ys),
+                                          max(xs) - min(xs), max(ys) - min(ys))):
+                self.selection.add(o.uid)
+
+    def _on_drag_motion(self, pos, rel):
+        kind = self._drag[0]
+        if kind == "cam":
+            self.cam_yaw -= rel[0] * 0.3       # 绝对角累积（度）
+            self.cam_pitch = glm.clamp(self.cam_pitch - rel[1] * 0.3,
+                                       -89.0, 89.0)
+        elif kind == "pan":
+            q = self.cam_quat_now()
+            right = q * glm.vec3(1, 0, 0)
+            up = q * glm.vec3(0, 1, 0)
+            scale = self.cam_pos.y * 0.0026    # 距地面越远平移越快（近似）
+            self.cam_pos -= right * rel[0] * scale
+            self.cam_pos += up * rel[1] * scale
+        elif kind == "gizmo":                  # Task 12 接管
+            self._gizmo_motion(pos)
+
+    # ---- 手柄桩（Task 12 实现；本任务仅占位保证路由可跑）----
+    def _gizmo_pick(self, pos):
+        """手柄命中检测：命中返回部件标识，未命中 None"""
+        return None
+
+    def _gizmo_motion(self, pos):
+        """手柄拖拽步进（gizmo 拖拽态由 Task 12 接管）"""
+        pass
+
+    def _on_key(self, event):
+        k = event.key
+        mod = event.mod
+        if k == pygame.K_g:
+            self.gizmo = "move"
+        elif k == pygame.K_r:
+            self.gizmo = "rotate"
+        elif k == pygame.K_s:
+            self.gizmo = "scale"
+        elif k == pygame.K_z and mod & pygame.KMOD_CTRL:
+            if mod & pygame.KMOD_SHIFT:
+                self.undo.redo(self.proj)
+            else:
+                self.undo.undo(self.proj)
+            self.rebuild_render_models()
+            self.selection &= {o.uid for o in self.proj.models
+                               + self.proj.checkpoints
+                               + self.proj.references} | {TAKEOFF_UID}
+        elif k == pygame.K_a and mod & pygame.KMOD_CTRL:
+            if mod & pygame.KMOD_SHIFT:        # 全不选
+                self.clear_selection()
+            else:                              # 全选（物件+起飞标记）
+                self.selection = {o.uid for o in self.proj.models
+                                  + self.proj.checkpoints
+                                  + self.proj.references} | {TAKEOFF_UID}
+        elif k == pygame.K_c and mod & pygame.KMOD_CTRL:
+            self.copy_selected()
+        elif k == pygame.K_v and mod & pygame.KMOD_CTRL:
+            self.paste(self.ground_hit(*pygame.mouse.get_pos()))
+        elif k == pygame.K_DELETE:
+            self.delete_selected()
+        elif k == pygame.K_ESCAPE:
+            self.place = None
+            self.clear_selection()
