@@ -1862,15 +1862,21 @@ class TrackEditorScreen(Screen):
         self._quads = {}
 
     def reload(self):
-        """窗口重建后：GL 资源（线/参考图纹理）重载，模型重开"""
+        """窗口重建后：GL 资源（线/参考图纹理/模型）全部重载——旧上下文的
+        VAO/VBO/表面程序句柄已随上下文销毁失效，模型须重开（FlightScreen
+        整场景 teardown 重开同款语义；_tri 为纯 CPU 可保留）。副作用：
+        相机回初始位姿（与 enter 同源，可接受）。"""
+        if self._sun is not None:           # enter 会重建灯；不销毁会叠加点亮
+            self._sun.destroy()
+            self._sun = None
         if self._lines is not None:
             self._lines.dispose()
-        self._lines = LinePainter()
-        for uid, r in [(r.uid, r) for r in self.proj.references]:
-            old = self._quads.pop(uid, None)
-            if old:
-                old.dispose()
-        self.rebuild_render_models()
+            self._lines = None
+        for uid in list(self._quads):
+            self._quads.pop(uid).dispose()
+        self._obj_models.clear()            # 旧句柄失效，弃引用
+        self._scene_model = None
+        self.enter(self.app)                # 重走加载（灯/线/模型/资产全量重建）
 
     # ---- 对象渲染实例 ----
     def rebuild_render_models(self):
@@ -1923,16 +1929,18 @@ class TrackEditorScreen(Screen):
                              soup3D.proj_fov, self.view_rect())
 
     def _obj_obb(self, o):
-        """物件的 OBB (center, half, quat)。模型用包围盒×size；检查点/参考图
-        用薄板。资产缺失的模型用 0.5m 小立方兜底。"""
-        q = glm.quat(*o.toward)
-        if o in self.proj.models:
+        """物件的 OBB (center, half, quat)。按 isinstance 分派（参考图无
+        toward 字段，四元数只能在模型/检查点分支构造）。模型用包围盒×size；
+        检查点/参考图用薄板。资产缺失的模型用半边 0.5 兜底。"""
+        if isinstance(o, ModelObj):
+            q = glm.quat(*o.toward)
             bb = self._bbox.get(o.type)
             c, h = bb if bb else ((0, 0, 0), (0.5, 0.5, 0.5))
             center = glm.vec3(*o.pos) + q * (glm.vec3(*c)
                                              * glm.vec3(*o.size))
             half = glm.vec3(*h) * glm.vec3(*o.size)
-        elif o in self.proj.checkpoints:
+        elif isinstance(o, CheckpointObj):
+            q = glm.quat(*o.toward)
             cd = self.cp_defs.get(o.type)
             shape = cd.shape if cd else [(-1, -1), (1, -1), (1, 1), (-1, 1)]
             xs = [x * o.size[0] for x, _ in shape]
@@ -1941,7 +1949,7 @@ class TrackEditorScreen(Screen):
                 (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, 0.0)
             half = glm.vec3((max(xs) - min(xs)) / 2, (max(ys) - min(ys)) / 2,
                             0.05)
-        else:                            # 参考图（贴地面）
+        else:                            # 参考图（贴地面，朝向只有 yaw）
             center = glm.vec3(*o.pos)
             half = glm.vec3(o.size[0] / 2, 0.05, o.size[1] / 2)
             q = glm.angleAxis(glm.radians(o.yaw), glm.vec3(0, 1, 0))
