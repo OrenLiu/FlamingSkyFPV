@@ -799,7 +799,8 @@ Expected: FAIL（ModuleNotFoundError: editor）
 脚本契约：gen.py 顶层定义 generate(params) -> dict，键 "models"/"checkpoint"
 为条目列表，条目 schema 与 track config 完全一致。执行类比 shaderpacks
 （importlib 本地加载，不做沙箱——本地用户脚本信任先例）。
-模块缓存按 (路径, mtime)：脚本改后重跑即生效，无需重启。"""
+模块缓存按 (路径, mtime_ns, size)：脚本改后重跑即生效，无需重启
+（mtime 用 ns 粒度 + 文件 size 兜底，防 tmpfs mtime 粗粒度误命中）。"""
 import importlib.util
 import json
 import logging
@@ -901,9 +902,9 @@ def run_generator(gdef: GeneratorDef, params: dict,
         raise GeneratorError("gen.py 缺顶层 generate(params) 函数")
     try:
         out = fn(dict(params))
-        models = [parse_model_entry(e) for e in dict(out.get("models", []))]
+        models = [parse_model_entry(e) for e in list(out.get("models", []))]
         cps = [parse_checkpoint_entry(e)
-               for e in dict(out.get("checkpoint", []))]
+               for e in list(out.get("checkpoint", []))]
     except GeneratorError:
         raise
     except Exception as e:
