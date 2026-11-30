@@ -244,3 +244,50 @@ def import_asset(src, pid, prefix, root="project") -> str:
     if not target.exists():
         target.write_bytes(data)
     return name
+
+
+# ---- Task 3：工程导出为赛道（剥离生成器字段，track_loader 自校验） ----
+def export_track(proj, track_id, track_root="track", barrier_root="barrier",
+                 scene_root="scene", project_root="project") -> Path:
+    """工程 → track/{track_id}/：剥离 gid/generators/references，拷贴图，
+    经 load_track_dir 自校验后原子改名。失败清理临时目录并抛。"""
+    from track_loader import load_track_dir
+    if not proj.checkpoints:
+        raise ValueError("导出前至少需要 1 个检查点")
+    if not (Path(scene_root) / proj.scene / "config.json").is_file():
+        raise ValueError(f"场景不存在: {proj.scene}")
+    src_dir = Path(project_root) / proj.pid
+    data = {"name": proj.name, "scene": proj.scene,
+            "takeoff": list(proj.takeoff),
+            "start_is_end": proj.start_is_end,
+            "models": [model_entry(m) for m in proj.models],
+            "checkpoint": [checkpoint_entry(c) for c in proj.checkpoints]}
+    for e in data["models"] + data["checkpoint"]:
+        e.pop("gid", None)                       # 剥离生成器归属
+    tex_files = sorted({v for m in proj.models for v in m.texture.values()
+                        if isinstance(v, str)})
+    tdir = Path(track_root)
+    tdir.mkdir(parents=True, exist_ok=True)
+    tmp = tdir / f".tmp_export_{track_id}"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir()
+    try:
+        (tmp / "config.json").write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        for f in tex_files:
+            src_f = src_dir / f
+            if not src_f.is_file():
+                raise FileNotFoundError(f"工程内缺少贴图文件: {f}")
+            shutil.copy2(src_f, tmp / f)
+        info = load_track_dir(tmp, barrier_root, scene_root)
+        if not info.valid:
+            raise ValueError(f"导出校验失败: {info.error}")
+        dest = tdir / track_id
+        if dest.exists():
+            shutil.rmtree(dest)                 # 同名赛道整体覆盖（导出即最新）
+        tmp.rename(dest)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return dest

@@ -172,6 +172,38 @@ def _track_model(entry: dict, bm_cache: dict, barrier_root) -> TrackModel:
                       holder=bm.holder, texture=tex)
 
 
+def load_track_dir(d, barrier_root="barrier", scene_root="scene") -> TrackInfo:
+    """解析单个赛道目录（list_tracks 与编辑器导出自校验共用）。
+    非法直接抛异常；调用方决定标 invalid（list_tracks）或报错（导出）。"""
+    cp_cache, bm_cache = {}, {}
+    data = json.loads((Path(d) / "config.json").read_text(encoding="utf-8"))
+    name = str(data["name"])
+    sc = str(data["scene"])
+    if not (Path(scene_root) / sc / "config.json").is_file():
+        raise FileNotFoundError(f"场景不存在: {sc}")
+    takeoff = [float(v) for v in data["takeoff"]]
+    if len(takeoff) < 3:
+        raise ValueError(f"takeoff 至少 3 分量: {takeoff}")
+    yaw = takeoff[3] if len(takeoff) > 3 else 0.0
+    q_yaw = glm.angleAxis(glm.radians(yaw), glm.vec3(0, 1, 0))
+    qb = quat_render_to_bullet((q_yaw.w, q_yaw.x, q_yaw.y, q_yaw.z))
+    models = [_track_model(m, bm_cache, barrier_root)
+              for m in data.get("models", [])]
+    cps = []
+    for c in data.get("checkpoint", []):
+        cid = str(c["type"])
+        if cid not in cp_cache:
+            cp_cache[cid] = load_checkpoint_def(cid, barrier_root)
+        cps.append(build_checkpoint_geom(c, cp_cache[cid]))
+    if not cps:
+        raise ValueError("赛道至少需要 1 个检查点")
+    return TrackInfo(dir=Path(d), name=name, scene=sc,
+                     takeoff_pos_b=pos_render_to_bullet(takeoff),
+                     takeoff_quat_b=(qb.w, qb.x, qb.y, qb.z),
+                     start_is_end=bool(data.get("start_is_end", False)),
+                     models=models, checkpoints=cps)
+
+
 def list_tracks(track_root="track", scene=None, barrier_root="barrier",
                 scene_root="scene") -> list:
     """枚举赛道；非法标 invalid 不剔除（scene_loader 惯例）。
@@ -179,39 +211,17 @@ def list_tracks(track_root="track", scene=None, barrier_root="barrier",
     root = Path(track_root)
     if not root.is_dir():
         return []
-    out, cp_cache, bm_cache = [], {}, {}
+    out = []
     for d in sorted(root.iterdir()):
         if not d.is_dir():
             continue
         try:
             data = json.loads((d / "config.json").read_text(encoding="utf-8"))
-            name = str(data["name"])
+            str(data["name"])   # 缺 name 键的报错先于 scene 过滤（同原实现）
             sc = str(data["scene"])
             if scene is not None and sc != scene:
                 continue
-            if not (Path(scene_root) / sc / "config.json").is_file():
-                raise FileNotFoundError(f"场景不存在: {sc}")
-            takeoff = [float(v) for v in data["takeoff"]]
-            if len(takeoff) < 3:
-                raise ValueError(f"takeoff 至少 3 分量: {takeoff}")
-            yaw = takeoff[3] if len(takeoff) > 3 else 0.0
-            q_yaw = glm.angleAxis(glm.radians(yaw), glm.vec3(0, 1, 0))
-            qb = quat_render_to_bullet((q_yaw.w, q_yaw.x, q_yaw.y, q_yaw.z))
-            models = [_track_model(m, bm_cache, barrier_root)
-                      for m in data.get("models", [])]
-            cps = []
-            for c in data.get("checkpoint", []):
-                cid = str(c["type"])
-                if cid not in cp_cache:
-                    cp_cache[cid] = load_checkpoint_def(cid, barrier_root)
-                cps.append(build_checkpoint_geom(c, cp_cache[cid]))
-            if not cps:
-                raise ValueError("赛道至少需要 1 个检查点")
-            info = TrackInfo(dir=d, name=name, scene=sc,
-                             takeoff_pos_b=pos_render_to_bullet(takeoff),
-                             takeoff_quat_b=(qb.w, qb.x, qb.y, qb.z),
-                             start_is_end=bool(data.get("start_is_end", False)),
-                             models=models, checkpoints=cps)
+            info = load_track_dir(d, barrier_root, scene_root)
         except Exception as e:
             info = TrackInfo(dir=d, valid=False, error=str(e))
             log.warning("invalid track '%s': %s", d.name, e)
