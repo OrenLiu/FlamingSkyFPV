@@ -7,6 +7,7 @@ import glm
 import imgui
 from ui_scale import u
 
+from editor.generators import default_params
 from project_store import import_asset   # Task 15 参考图导入接线用
 from screens.track_editor import TAKEOFF_UID, snap3
 
@@ -19,6 +20,7 @@ def draw_ui(ed):
     draw_cp_markers(ed)          # 序号/箭头屏幕标注（背景层）
     if ed.box_drag_rect:         # 框选矩形（背景层，Task 11 记录）
         _draw_box_rect(ed)
+    draw_gen_dialog(ed)          # 生成器参数表单弹窗（Task 14）
 
 
 def draw_toolbar(ed):
@@ -291,6 +293,82 @@ def draw_object_bar(ed):
     for name in ed.invalid_gen_ids:
         imgui.text_disabled(f"[损坏] {name}")
     imgui.end()
+
+
+def draw_gen_dialog(ed):
+    """生成器参数弹窗：gen_params_new（新建组）/ gen_params（改参重生成）。
+    表单由 ParamDef schema 自动生成（spec §3.2）。"""
+    if not isinstance(ed.dialog, tuple):
+        return
+    kind, payload = ed.dialog
+    if kind == "gen_params_new":
+        gd = next((g for g in ed.asset_gens if g.id == payload["gen_id"]), None)
+        if gd is None:
+            ed.dialog = None
+            return
+        grp = None                          # 新建：默认参数
+        title = f"生成器：{gd.name}"
+    elif kind == "gen_params":
+        grp = next((g for g in ed.proj.generators
+                    if g.gid == payload["gid"]), None)
+        gd = next((g for g in ed.asset_gens if grp and g.id == grp.id), None)
+        if grp is None or gd is None:
+            ed.dialog = None
+            return
+        title = f"重新生成：{gd.name}（组 {grp.gid}）"
+    else:
+        return
+    imgui.open_popup(title)
+    if imgui.begin_popup_modal(title, flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+        # 表单值跨帧保存（实现修正）：imgui 即时模式每帧重绘，若每帧从
+        # 组参数/默认值重建 values，用户当帧输入下一帧即被重置（简报
+        # 原样不可用）。挂在 ed.gen_form=(title, values)，弹窗会话（title
+        # 不同=另开一窗）切换时初始化一次；取消/生成时置 None——同窗
+        # 再开回到组参数/默认值。初值以默认参数垫底再覆盖组参数：存档
+        # 早于 config.json 改版时缺 key 不至 KeyError（多余旧键原样保留）
+        sess = getattr(ed, "gen_form", None)
+        if sess is None or sess[0] != title:
+            base = default_params(gd)
+            if grp:
+                base.update(grp.params)
+            sess = (title, base)
+            ed.gen_form = sess
+        values = sess[1]
+        for p in gd.params:
+            if p.type in ("int", "float"):
+                step = p.step or (1 if p.type == "int" else 0.1)
+                changed, v = imgui.input_float(p.label, values[p.key],
+                                               step=step)
+                if changed:
+                    v = round(v) if p.type == "int" else v
+                    if p.min is not None:
+                        v = max(p.min, v)
+                    if p.max is not None:
+                        v = min(p.max, v)
+                    values[p.key] = v
+            elif p.type == "bool":
+                changed, v = imgui.checkbox(p.label, values[p.key])
+                if changed:
+                    values[p.key] = v
+            else:                            # enum
+                cur = values[p.key]
+                if imgui.begin_combo(p.label, str(cur)):
+                    for val, label in p.options:
+                        if imgui.selectable(label, val == cur)[0]:
+                            values[p.key] = val
+                    imgui.end_combo()
+        if imgui.button("生成", u(100), u(30)):
+            imgui.close_current_popup()      # 显式关 modal，防 imgui 栈残留
+            gid = payload.get("gid")
+            err = ed.run_generator_group(gid, gd.id, values)
+            ed.dialog = ("error", {"msg": err}) if err else None
+            ed.gen_form = None
+        imgui.same_line()
+        if imgui.button("取消", u(100), u(30)):
+            imgui.close_current_popup()
+            ed.dialog = None
+            ed.gen_form = None
+        imgui.end_popup()
 
 
 def draw_cp_markers(ed):

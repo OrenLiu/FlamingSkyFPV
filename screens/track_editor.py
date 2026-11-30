@@ -16,13 +16,15 @@ import soup3D
 from ui_scale import u
 
 from editor.commands import UndoStack, project_state
-from editor.generators import list_generators
+from editor.generators import (GeneratorError, list_generators,
+                               run_generator)
 from editor.picking import (axis_drag_t, axis_screen_hit, cam_quat,
                             checkpoint_segments, obb_corners, obb_segments,
                             parse_obj_triangles, quantize, ray_obb,
                             ray_triangles, screen_angle, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
-from project_store import CheckpointObj, ModelObj, Project, ReferenceObj
+from project_store import (CheckpointObj, GenGroup, ModelObj, Project,
+                           ReferenceObj)
 from race import project_marker
 from scene_loader import list_scenes
 from static_render import render_static
@@ -454,6 +456,42 @@ class TrackEditorScreen(Screen):
     def delete_selected(self):
         for uid in list(self.selection):
             self.remove_uid(uid)
+
+    def run_generator_group(self, gid, gen_id, params):
+        """执行生成器：gid=None 新建组（分配新 gid）；否则替换该组全部成员。
+        返回错误字符串（成功 None）。整组替换=一个撤销单元（spec §3.2）。"""
+        gd = next((g for g in self.asset_gens if g.id == gen_id), None)
+        if gd is None:
+            return f"生成器不存在: {gen_id}"
+        try:
+            out = run_generator(gd, params)
+        except GeneratorError as e:
+            return str(e)
+        new_models = out["models"]
+        new_cps = out["checkpoint"]
+        if not new_models and not new_cps:
+            return "生成器未产出任何物件"
+        new_gid = gid or f"g{next(self._uid_seq)}"
+        for o in new_models + new_cps:
+            o.uid = next(self._uid_seq)
+            o.gid = new_gid
+
+        def _apply():
+            if gid is not None:                 # 替换旧组成员
+                self.proj.models = [m for m in self.proj.models
+                                    if m.gid != gid]
+                self.proj.checkpoints = [c for c in self.proj.checkpoints
+                                         if c.gid != gid]
+                self.proj.generators = [g for g in self.proj.generators
+                                        if g.gid != gid]
+            self.proj.generators.append(GenGroup(gid=new_gid, id=gen_id,
+                                                 params=dict(params)))
+            self.proj.models += new_models
+            self.proj.checkpoints += new_cps
+            self.rebuild_render_models()
+        self.undo.commit(self.proj, "生成器生成", _apply)
+        self.selection = {o.uid for o in new_models + new_cps}
+        return None
 
     def reorder_checkpoint(self, i, j):
         """检查点调序（撤销单元）；调序后 checkpoint 顺序=穿越顺序"""
