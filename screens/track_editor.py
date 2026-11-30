@@ -17,7 +17,7 @@ from editor.generators import list_generators
 from editor.picking import (cam_quat, checkpoint_segments, obb_segments,
                             parse_obj_triangles, ray_obb, ray_triangles,
                             screen_to_ray, takeoff_segments)
-from project_store import Project
+from project_store import CheckpointObj, ModelObj, Project
 from scene_loader import list_scenes
 from static_render import render_static
 from track_loader import load_barrier_model, load_checkpoint_def
@@ -149,15 +149,25 @@ class TrackEditorScreen(Screen):
         self._quads = {}
 
     def reload(self):
-        """窗口重建后：GL 资源（线/参考图纹理）重载，模型重开"""
-        if self._lines is not None:
+        """窗口重建后：GL 资源全量重载。审查修复：仅重建线/quad 不够——
+        旧 GL 上下文销毁后 _obj_models 的 rend_cached VAO/VBO 缓存与表面
+        程序句柄全部失效，场景模型同理，必须整体重走 enter 加载链。
+        副作用：相机回到初始位姿（takeoff 上方俯视，可接受）。"""
+        if self._sun is not None:        # 先销毁，防 enter 二次建灯叠加
+            self._sun.destroy()
+            self._sun = None
+        if self._lines is not None:      # 置 None：enter 提前 return 时留旧引用
             self._lines.dispose()
-        self._lines = LinePainter()
-        for uid, r in [(r.uid, r) for r in self.proj.references]:
-            old = self._quads.pop(uid, None)
-            if old:
-                old.dispose()
-        self.rebuild_render_models()
+            self._lines = None
+        for q in self._quads.values():
+            q.dispose()
+        self._quads = {}
+        self._obj_models.clear()
+        self._scene_model = None
+        self.invalid_barrier_names.clear()   # enter 的 _load_assets 会重收集
+        self.invalid_cp_names.clear()
+        self.invalid_gen_ids.clear()
+        self.enter(self.app)
 
     # ---- 对象渲染实例 ----
     def rebuild_render_models(self):
@@ -211,15 +221,18 @@ class TrackEditorScreen(Screen):
 
     def _obj_obb(self, o):
         """物件的 OBB (center, half, quat)。模型用包围盒×size；检查点/参考图
-        用薄板。资产缺失的模型用 0.5m 小立方兜底。"""
-        q = glm.quat(*o.toward)
-        if o in self.proj.models:
+        用薄板。资产缺失的模型用 0.5m 小立方兜底。
+        审查修复：按类型 isinstance 分派（dataclass 值相等会让 `in` 误判，
+        且 ReferenceObj 无 toward 字段——无条件 glm.quat(*o.toward) 必炸）。"""
+        if isinstance(o, ModelObj):
+            q = glm.quat(*o.toward)
             bb = self._bbox.get(o.type)
             c, h = bb if bb else ((0, 0, 0), (0.5, 0.5, 0.5))
             center = glm.vec3(*o.pos) + q * (glm.vec3(*c)
                                              * glm.vec3(*o.size))
             half = glm.vec3(*h) * glm.vec3(*o.size)
-        elif o in self.proj.checkpoints:
+        elif isinstance(o, CheckpointObj):
+            q = glm.quat(*o.toward)
             cd = self.cp_defs.get(o.type)
             shape = cd.shape if cd else [(-1, -1), (1, -1), (1, 1), (-1, 1)]
             xs = [x * o.size[0] for x, _ in shape]
@@ -228,7 +241,7 @@ class TrackEditorScreen(Screen):
                 (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, 0.0)
             half = glm.vec3((max(xs) - min(xs)) / 2, (max(ys) - min(ys)) / 2,
                             0.05)
-        else:                            # 参考图（贴地面）
+        else:                            # 参考图（贴地面，无 toward）
             center = glm.vec3(*o.pos)
             half = glm.vec3(o.size[0] / 2, 0.05, o.size[1] / 2)
             q = glm.angleAxis(glm.radians(o.yaw), glm.vec3(0, 1, 0))
