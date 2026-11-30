@@ -1180,7 +1180,7 @@ def test_axis_drag_t():
 
 def test_screen_angle_and_quantize():
     import math
-    assert screen_angle(110, 90, 10, 10) == pytest.approx(0.0)   # 正右方
+    assert screen_angle(110, 10, 10, 10) == pytest.approx(0.0)   # 正右方
     assert screen_angle(10, 110, 10, 10) == pytest.approx(math.pi / 2)
     assert quantize(1.23, 0.5) == pytest.approx(1.0)
     assert quantize(1.3, 0.5) == pytest.approx(1.5)
