@@ -162,7 +162,8 @@ def draw_cp_panel(ed):
             imgui.push_style_color(imgui.COLOR_BUTTON, 0.3, 0.45, 0.3, 1)
         name = (ed.cp_defs[c.type].name if c.type in ed.cp_defs
                 else c.type)
-        if imgui.button(f"#{i + 1} {name}", u(226), u(26)):
+        # 行宽自洽：按钮+两箭头+间距须 ≤ 内容区（u(300)-2×内边距）——u(226) 时下行箭头被裁
+        if imgui.button(f"#{i + 1} {name}", u(200), u(26)):
             ed.select_only(c.uid)
         if selected:
             imgui.pop_style_color(1)
