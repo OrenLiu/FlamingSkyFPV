@@ -48,19 +48,22 @@ def draw_menu_bar(ed):
                                hasattr(ed, "request_quit"))[0]:
                 ed.request_quit()
             imgui.end_menu()
-        if imgui.begin_menu("检查点"):
-            for mode, label in (("index", "显示：序号"),
-                                ("arrow", "显示：箭头")):
-                if imgui.menu_item(label, None,
-                                   ed.cp_display == mode)[0]:
-                    ed.cp_display = mode
-            imgui.end_menu()
-        if imgui.begin_menu("手柄"):
-            for mode, label in (("move", "移动"), ("rotate", "旋转"),
-                                ("scale", "缩放")):
-                if imgui.menu_item(label, None, ed.gizmo == mode)[0]:
-                    ed.gizmo = mode
-            imgui.end_menu()
+        imgui.same_line()
+        imgui.dummy(u(16), u(0))          # 与「文件」菜单拉开间距
+        imgui.same_line()
+        # 循环切换按钮（用户裁定替代下拉菜单）：点一下换下一个状态，
+        # 按钮文案显示当前状态
+        CP_MODES = ("index", "arrow")
+        CP_LABELS = {"index": "序号", "arrow": "箭头"}
+        cur = CP_MODES.index(ed.cp_display) if ed.cp_display in CP_MODES else 0
+        if imgui.button(f"检查点:{CP_LABELS[CP_MODES[cur % 2]]}"):
+            ed.cp_display = CP_MODES[(cur + 1) % 2]
+        imgui.same_line()
+        GZ_MODES = ("move", "rotate", "scale")
+        GZ_LABELS = {"move": "移动", "rotate": "旋转", "scale": "缩放"}
+        cur = GZ_MODES.index(ed.gizmo) if ed.gizmo in GZ_MODES else 0
+        if imgui.button(f"手柄:{GZ_LABELS[GZ_MODES[cur % 3]]}"):
+            ed.gizmo = GZ_MODES[(cur + 1) % 3]
         # 栏内读窗口高（菜单栏真实高度，含缩放）——面板据此下移
         ed._menu_h = imgui.get_window_height()
         imgui.end_main_menu_bar()
