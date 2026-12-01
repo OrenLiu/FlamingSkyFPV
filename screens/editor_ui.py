@@ -16,7 +16,8 @@ from screens.track_editor import TAKEOFF_UID, snap3
 
 
 def draw_ui(ed):
-    draw_toolbar(ed)
+    draw_menu_bar(ed)
+    draw_ref_bar(ed)
     draw_cp_panel(ed)
     draw_sel_panel(ed)
     draw_object_bar(ed)
@@ -28,64 +29,58 @@ def draw_ui(ed):
     draw_popups(ed)              # 保存/导出/退出/错误弹窗（Task 16）
 
 
-def draw_toolbar(ed):
-    """顶部横条（spec §6）。"""
+def draw_menu_bar(ed):
+    """顶部主菜单栏（用户裁定）：文件（保存/另存为/导出/退出）、检查点
+    （显示模式）、手柄（三模式）三菜单；参考图控件保留为下方细条
+    （draw_ref_bar）。菜单栏高度写入 ed._menu_h 供各面板让位。"""
+    if imgui.begin_main_menu_bar():
+        if imgui.begin_menu("文件"):
+            if imgui.menu_item("保存", None, False,
+                               hasattr(ed, "save"))[0]:
+                ed.save()
+            if imgui.menu_item("另存为…")[0]:
+                ed.dialog = ("save_as", {"pid": ed.proj.pid,
+                                         "name": ed.proj.name})
+            if imgui.menu_item("导出为赛道…")[0]:
+                ed.dialog = ("export", {"tid": ed.proj.pid})
+            imgui.separator()
+            if imgui.menu_item("退出", None, False,
+                               hasattr(ed, "request_quit"))[0]:
+                ed.request_quit()
+            imgui.end_menu()
+        if imgui.begin_menu("检查点"):
+            for mode, label in (("index", "显示：序号"),
+                                ("arrow", "显示：箭头")):
+                if imgui.menu_item(label, None,
+                                   ed.cp_display == mode)[0]:
+                    ed.cp_display = mode
+            imgui.end_menu()
+        if imgui.begin_menu("手柄"):
+            for mode, label in (("move", "移动"), ("rotate", "旋转"),
+                                ("scale", "缩放")):
+                if imgui.menu_item(label, None, ed.gizmo == mode)[0]:
+                    ed.gizmo = mode
+            imgui.end_menu()
+        # 栏内读窗口高（菜单栏真实高度，含缩放）——面板据此下移
+        ed._menu_h = imgui.get_window_height()
+        imgui.end_main_menu_bar()
+
+
+def draw_ref_bar(ed):
+    """菜单栏下方的参考图细条（用户裁定：参考图相关选项暂不并入菜单）：
+    添加参考图（**系统**文件窗）/透明度滑条/覆盖方式切换。"""
     io = imgui.get_io()
-    imgui.set_next_window_position(0, 0)
-    imgui.set_next_window_size(io.display_size.x, u(76))
+    menu_h = getattr(ed, "_menu_h", u(24))
+    imgui.set_next_window_position(0, menu_h)
+    imgui.set_next_window_size(io.display_size.x, u(34))
     imgui.push_style_color(imgui.COLOR_WINDOW_BACKGROUND, 0.08, 0.08, 0.10, 0.9)
-    imgui.begin("##editor_toolbar",
+    imgui.begin("##editor_refbar",
                 flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_MOVE
                 | imgui.WINDOW_NO_RESIZE | imgui.WINDOW_NO_COLLAPSE)
-    # 保存/退出的完整流程（save()/request_quit()）在 Task 16 落地；此前
-    # 按 hasattr 门控，防点击即 AttributeError（简报前向引用，实现裁定）
-    if imgui.button("保存", u(72), u(30)) and hasattr(ed, "save"):
-        ed.save()
-    imgui.same_line()
-    if imgui.button("另存为…", u(88), u(30)):
-        ed.dialog = ("save_as", {"pid": ed.proj.pid, "name": ed.proj.name})
-    imgui.same_line()
-    if imgui.button("导出为赛道…", u(112), u(30)):
-        ed.dialog = ("export", {"tid": ed.proj.pid})
-    imgui.same_line()
-    if imgui.button("退出", u(64), u(30)) and hasattr(ed, "request_quit"):
-        ed.request_quit()
-    imgui.same_line(u(400))
-    imgui.text("检查点显示:")
-    imgui.same_line()
-    for mode, label in (("index", "序号"), ("arrow", "箭头")):
-        # active 进按钮前捕获：点击当帧状态翻转，push/pop 若分别判
-        # 前后状态会失衡（点非活动按钮：不 push 却 pop → 空栈断言崩溃）
-        active = ed.cp_display == mode
-        if active:
-            imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
-        if imgui.button(label, u(56), u(28)):
-            ed.cp_display = mode
-        if active:
-            imgui.pop_style_color(1)
-        imgui.same_line()
-    imgui.same_line(u(640))
-    imgui.text("手柄:")
-    imgui.same_line()
-    for mode, label in (("move", "移动"), ("rotate", "旋转"),
-                        ("scale", "缩放")):
-        active = ed.gizmo == mode     # 同上：点击当帧不失衡
-        if active:
-            imgui.push_style_color(imgui.COLOR_BUTTON, 0.25, 0.5, 0.3, 1)
-        if imgui.button(label, u(56), u(28)):
-            ed.gizmo = mode
-        if active:
-            imgui.pop_style_color(1)
-        imgui.same_line()
-    imgui.same_line(u(900))
-    if imgui.button("添加参考图…", u(112), u(30)):
-        ed.dialog = ("file", {"purpose": "reference"})
-    # 第二行：参考图透明度滑条 + 覆盖方式切换（spec §6）。作用域=选中的
-    # 参考图，未选参考图时作用于全部；无参考图时控件无效果。
-    # x 起点 u(400)（简报为 u(8)）：检查点面板占 (0,u(52)) 宽 u(300)，第二
-    # 行 y=u(44) 从最左起会被该面板盖住大半——实现裁定右移与「检查点显示:」
-    # 列对齐；滑条默认宽=窗口内容宽（全屏），会把覆盖按钮挤出屏幕，push_
-    # item_width 限宽（drone_params 同款手法）
+    imgui.set_cursor_pos((u(8), u(2)))
+    if imgui.button("添加参考图…", u(112), u(28)):
+        ed.open_file_dialog("reference")
+    # 作用域=选中的参考图，未选参考图时作用于全部；无参考图时控件无效果。
     refs = ed.proj.references
     target = [r for r in refs if r.uid in ed.selection]
     scope = target if target else refs
@@ -93,7 +88,7 @@ def draw_toolbar(ed):
     # 入栈——多选/全部时 ("ref", uid) 键只能记 scope[0] 一份快照，语义不
     # 严谨；多/零个时直改不入栈
     single = len(scope) == 1
-    imgui.set_cursor_pos((u(400), u(44)))
+    imgui.set_cursor_pos((u(160), u(7)))
     imgui.text("参考图透明度")
     imgui.same_line()
     imgui.push_item_width(u(200))
@@ -128,9 +123,34 @@ def draw_toolbar(ed):
     imgui.pop_style_color(1)
 
 
+_TK = {"root": None}
+
+
+def system_open_dialog(title):
+    """系统原生文件选择窗（tkinter askopenfilename，用户裁定替代自绘
+    选择器）。阻塞模态；取消返回 None。Tk root 模块级缓存复用（反复
+    建/销毁在部分平台不稳）。"""
+    import tkinter as tk
+    from tkinter import filedialog
+    if _TK["root"] is None:
+        _TK["root"] = tk.Tk()
+        _TK["root"].withdraw()
+    root = _TK["root"]
+    root.attributes("-topmost", True)
+    try:
+        path = filedialog.askopenfilename(
+            parent=root, title=title,
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.webp"),
+                       ("所有文件", "*.*")])
+    finally:
+        root.attributes("-topmost", False)
+    return str(path) if path else None
+
+
 def draw_cp_panel(ed):
     """左上：检查点按穿越序列表（spec §6）——选中同步 / ▲▼ 调序。"""
-    imgui.set_next_window_position(0, u(52))
+    y = getattr(ed, "_menu_h", u(24)) + u(38)
+    imgui.set_next_window_position(0, y)
     imgui.set_next_window_size(u(300), u(300))
     imgui.begin("检查点",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
@@ -158,7 +178,7 @@ def draw_cp_panel(ed):
 
 def draw_sel_panel(ed):
     """左下：选中物体信息（spec §6）。"""
-    imgui.set_next_window_position(0, u(360))
+    imgui.set_next_window_position(0, getattr(ed, "_menu_h", u(24)) + u(346))
     imgui.set_next_window_size(u(300), u(340))
     imgui.begin("选中物体",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
@@ -294,8 +314,7 @@ def _draw_texture_editor(ed, o):
                 ed.commit_texture(o, snap)
             ed.rebuild_textures(o)
         if imgui.button("用图片…", u(88), u(24)):
-            ed.dialog = ("file", {"purpose": "texture",
-                                  "uid": o.uid, "opt": opt})
+            ed.open_file_dialog("texture", {"uid": o.uid, "opt": opt})
         imgui.same_line()
         if cur is not None and imgui.button("清除", u(56), u(24)):
             ed.undo.commit(ed.proj, "清材质", lambda: o.texture.pop(opt, None))
@@ -318,7 +337,8 @@ def _draw_generator_card(ed, o):
 def draw_object_bar(ed):
     """右侧物件栏（spec §6）：生成器/基础模型/检查点三分区。"""
     io = imgui.get_io()
-    imgui.set_next_window_position(io.display_size.x - u(260), u(52))
+    imgui.set_next_window_position(io.display_size.x - u(260),
+                                   getattr(ed, "_menu_h", u(24)) + u(38))
     imgui.set_next_window_size(u(260), io.display_size.y - u(52))
     imgui.begin("物件栏", flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
     if ed.place is not None:
@@ -538,19 +558,8 @@ def draw_file_dialog(ed):
             payload = ed.dialog[1]
             ed.dialog = None
             ed.filedlg = None
-            if payload.get("purpose") == "reference":
-                ed.add_reference(picked)
-            else:                        # texture：贴图替换选图
-                o = next((x for x in ed.proj.models
-                          if x.uid == payload.get("uid")), None)
-                if o is not None:
-                    name = import_asset(picked, ed.proj.pid, "tex")
-                    # 换贴图撤销（终审 I-2）：赋值前拍工程快照，push 入栈
-                    before_state = project_state(ed.proj)
-                    o.texture[payload["opt"]] = name
-                    ed.rebuild_textures(o)
-                    ed.undo.push("换贴图", before_state,
-                                 project_state(ed.proj))
+            ed._dispatch_file_pick(payload.get("purpose", "reference"),
+                                   payload, picked)
 
 
 def draw_popups(ed):

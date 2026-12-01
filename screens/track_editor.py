@@ -452,6 +452,44 @@ class TrackEditorScreen(Screen):
         self.undo.commit(self.proj, f"放置{type_id}", _add)
         return obj
 
+    def open_file_dialog(self, purpose="reference", payload=None):
+        """打开**系统原生**文件选择窗（tkinter；用户裁定替代自绘选择器）。
+        阻塞式模态——选定后同帧分派；取消无操作；tkinter 不可用（缺
+        python3-tk 等）时回退自绘 imgui FileDialog。"""
+        payload = dict(payload or {}, purpose=purpose)
+        path = None
+        system_ok = True
+        try:
+            from screens.editor_ui import system_open_dialog
+            path = system_open_dialog("选择图片")
+        except Exception:
+            system_ok = False
+            log.warning("系统文件对话框不可用，回退内置选择器",
+                        exc_info=True)
+        if not system_ok:
+            self.dialog = ("file", payload)      # 回退自绘选择器
+            return
+        if path is None:
+            return                               # 用户取消
+        self._dispatch_file_pick(purpose, payload, path)
+
+    def _dispatch_file_pick(self, purpose, payload, path):
+        """文件选择确认后的统一分派（系统窗与自绘选择器共用）：
+        reference→加参考图；texture→贴图替换（含撤销入栈）。"""
+        if purpose == "reference":
+            self.add_reference(path)
+            return
+        o = next((x for x in self.proj.models
+                  if x.uid == payload.get("uid")), None)
+        if o is None:
+            return
+        name = import_asset(path, self.proj.pid, "tex")
+        # 换贴图撤销（终审 I-2）：赋值前拍工程快照，push 入栈
+        before_state = project_state(self.proj)
+        o.texture[payload["opt"]] = name
+        self.rebuild_textures(o)
+        self.undo.push("换贴图", before_state, project_state(self.proj))
+
     def add_reference(self, path) -> "str | None":
         """添加参考图（Task 15）：拷入工程目录、按图像纵横比定世界尺寸
         （宽 10m）、放在相机视线落点（无交点则原点上方 0.1m）。撤销单元。"""
