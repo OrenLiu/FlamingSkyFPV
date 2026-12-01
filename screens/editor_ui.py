@@ -454,11 +454,17 @@ def draw_cp_markers(ed):
                                     ctr.z + fwd.z))
             if tip is not None:
                 ang = math.atan2(tip[1] - y, tip[0] - x)
-                for off, ln in ((0, u(16)), (2.6, u(9)), (-2.6, u(9))):
-                    tx = x + math.cos(ang + off) * ln
-                    ty = y + math.sin(ang + off) * ln
-                    dl.add_line(x, y, tx, ty, imgui.get_color_u32_rgba(
-                        0.2, 0.9, 0.9, 0.9), u(2))
+                col = imgui.get_color_u32_rgba(0.2, 0.9, 0.9, 0.9)
+                # 主线：中心 → 尖端；倒刺从**尖端**往回画（曾误从中心画
+                # 成尾部燕尾——箭头方向看着反了）
+                tipx = x + math.cos(ang) * u(16)
+                tipy = y + math.sin(ang) * u(16)
+                dl.add_line(x, y, tipx, tipy, col, u(2))
+                for off in (2.6, -2.6):
+                    dl.add_line(tipx, tipy,
+                                tipx + math.cos(ang + off) * u(9),
+                                tipy + math.sin(ang + off) * u(9),
+                                col, u(2))
 
 
 def _draw_box_rect(ed):
