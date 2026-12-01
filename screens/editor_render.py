@@ -135,6 +135,11 @@ class LinePainter:
             glEnable(GL_DEPTH_TEST)
         glBindVertexArray(0)
         glUseProgram(0)
+        # GL_ARRAY_BUFFER 必须显式归零：pyimgui 的 PygameRenderer 是固定管
+        # 线后端（客户端数组指针），非零绑定时 glVertexPointer 等的指针会被
+        # 解读为该 VBO 内偏移 → imgui 整帧画空（编辑器 UI 全部消失的根因；
+        # 飞行页 HUD 不走本路径故无恙）。glBindVertexArray(0) 不还原 buffer 绑定
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
 
     def dispose(self):
         glDeleteBuffers(1, [int(self._vbo)])
