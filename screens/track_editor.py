@@ -765,7 +765,9 @@ class TrackEditorScreen(Screen):
     def _on_drag_motion(self, pos, rel):
         kind = self._drag[0]
         if kind == "cam":
-            self.cam_yaw -= rel[0] * 0.3       # 绝对角累积（度）
+            # 引擎约定 Ry(−yaw)：拖右（rel[0]>0）应让视线右转 = yaw 增大
+            # （对齐引擎约定时符号未随翻，曾左右反向）
+            self.cam_yaw += rel[0] * 0.3       # 绝对角累积（度）
             self.cam_pitch = glm.clamp(self.cam_pitch - rel[1] * 0.3,
                                        -89.0, 89.0)
         elif kind == "pan":
