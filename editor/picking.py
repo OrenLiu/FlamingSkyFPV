@@ -7,8 +7,11 @@ import math
 
 
 def cam_quat(yaw_deg: float, pitch_deg: float) -> glm.quat:
-    """编辑器相机四元数：yaw 绕 Y（+ 向左转）、pitch 绕 X（+ 抬头）"""
-    qy = glm.angleAxis(glm.radians(yaw_deg), glm.vec3(0, 1, 0))
+    """编辑器相机四元数。约定必须与引擎 s3dm.euler_to_quat 逐位一致：
+    R = Ry(−yaw)·Rx(pitch)（roll 恒 0）——camera.turn 走引擎该函数渲染
+    场景，此处自算供叠加层/拾取投影；两处不一致时叠加层会相对场景
+    反向旋转（yaw 符号差异）并随平移产生视差错位。"""
+    qy = glm.angleAxis(glm.radians(-yaw_deg), glm.vec3(0, 1, 0))
     qx = glm.angleAxis(glm.radians(pitch_deg), glm.vec3(1, 0, 0))
     return qy * qx
 
