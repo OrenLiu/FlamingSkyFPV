@@ -802,19 +802,17 @@ class TrackEditorScreen(Screen):
         return [o for o in self.proj.models + self.proj.checkpoints
                 + self.proj.references if o.uid in self.selection]
 
-    def _gizmo_pick(self, pos) -> "str | None":
-        """左键按下时的手柄命中（move/scale=三轴；rotate 圈近似为轴端点）。
-        命中返回轴名并存 _drag 起点快照，未命中 None。
-        snap0 第 2 槽：模型/检查点存 toward 四元数、参考图存 yaw 度数
-        （ReferenceObj 无 toward 字段，简报原样必 AttributeError——实现修正）。"""
-        if not self.selection:
-            return None
-        anchor = self._gizmo_anchor()
-        anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
-                                   tuple(self.cam_pos), self.cam_quat_now(),
-                                   soup3D.proj_fov, self.view_rect())
+    def _gizmo_axis_ends(self, anchor, anchor_xy=None) -> "tuple | dict":
+        """手柄各轴端点的屏幕坐标（hover 高亮与 pick 命中共用）：
+        返回 (anchor_xy, {轴名: (ex, ey)})；锚点在机后/视锥外返回
+        (None, {})。"""
         if anchor_xy is None:
-            return None
+            anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
+                                       tuple(self.cam_pos),
+                                       self.cam_quat_now(),
+                                       soup3D.proj_fov, self.view_rect())
+        if anchor_xy is None:
+            return None, {}
         L = self._gizmo_len(anchor)
         ends = {}
         for name, axis in self.GIZMO_AXES.items():
@@ -824,6 +822,33 @@ class TrackEditorScreen(Screen):
                                 self.view_rect())
             if xy is not None:
                 ends[name] = xy
+        return anchor_xy, ends
+
+    def _gizmo_hover_axis(self) -> "str | None":
+        """鼠标悬停的手柄轴（与 pick 同一命中判定 u(10)）：选中非空、
+        非拖拽、鼠标不在 UI 上时才判定；用于绘制高亮。"""
+        if not self.selection or self._drag is not None:
+            return None
+        if imgui.get_io().want_capture_mouse:
+            return None
+        anchor = self._gizmo_anchor()
+        anchor_xy, ends = self._gizmo_axis_ends(anchor)
+        if anchor_xy is None:
+            return None
+        mx, my = pygame.mouse.get_pos()
+        return axis_screen_hit(anchor_xy, ends, mx, my, u(10))
+
+    def _gizmo_pick(self, pos) -> "str | None":
+        """左键按下时的手柄命中（move/scale=三轴；rotate 圈近似为轴端点）。
+        命中返回轴名并存 _drag 起点快照，未命中 None。
+        snap0 第 2 槽：模型/检查点存 toward 四元数、参考图存 yaw 度数
+        （ReferenceObj 无 toward 字段，简报原样必 AttributeError——实现修正）。"""
+        if not self.selection:
+            return None
+        anchor = self._gizmo_anchor()
+        anchor_xy, ends = self._gizmo_axis_ends(anchor)
+        if anchor_xy is None:
+            return None
         hit = axis_screen_hit(anchor_xy, ends, pos[0], pos[1], u(10))
         if hit is None:
             return None
@@ -965,32 +990,49 @@ class TrackEditorScreen(Screen):
 
     def _gizmo_draw(self, view, proj):
         """手柄线段（渲染系 → LinePainter）。move/scale=三轴；rotate=三圈
-        （每圈 32 段折线近似）。"""
+        （每圈 32 段折线近似）。悬停轴高亮（提亮+加粗）；depth=False 关深度
+        测试——手柄任何情况下不被场景/障碍物遮挡。"""
         if not self.selection:
             return
         anchor = self._gizmo_anchor()
         L = self._gizmo_len(anchor)
-        segs = []
+        hover = self._gizmo_hover_axis()
+
+        def hl(col):                       # 高亮色：向白提亮
+            return (min(1.0, c * 0.45 + 0.62) for c in col[:3])
+
+        normal, hot = [], []
         if self.gizmo in ("move", "scale"):
             for name, col in self.AXIS_COL.items():
                 tip = anchor + glm.vec3(*self.GIZMO_AXES[name]) * L
-                segs += (anchor.x, anchor.y, anchor.z, *col,
-                         tip.x, tip.y, tip.z, *col)
+                seg = (anchor.x, anchor.y, anchor.z, *col,
+                       tip.x, tip.y, tip.z, *col)
+                if name == hover:
+                    seg = (anchor.x, anchor.y, anchor.z, *hl(col), 1.0,
+                           tip.x, tip.y, tip.z, *hl(col), 1.0)
+                    hot += seg
+                else:
+                    normal += seg
         else:                              # rotate：三轴正交圆
             for name, col in self.AXIS_COL.items():
                 axis = glm.vec3(*self.GIZMO_AXES[name])
                 u_ = glm.vec3(0, 1, 0) if name != "y" else glm.vec3(1, 0, 0)
                 v_ = glm.cross(axis, u_)
+                c = (*hl(col), 1.0) if name == hover else col
                 prev = None
                 for i in range(33):
                     a = i / 32 * 2 * math.pi
                     p = anchor + (u_ * math.cos(a) + v_ * math.sin(a)) \
                         * L * 0.8
                     if prev is not None:
-                        segs += (*prev, *col, p.x, p.y, p.z, *col)
+                        seg = (*prev, *c, p.x, p.y, p.z, *c)
+                        (hot if name == hover else normal).__iadd__(seg)
                     prev = (p.x, p.y, p.z)
-        if self._lines is not None and segs:
-            self._lines.draw(segs, view, proj, width=u(2))
+        if self._lines is not None:
+            if normal:
+                self._lines.draw(normal, view, proj, width=u(2), depth=False)
+            if hot:
+                self._lines.draw(hot, view, proj, width=u(3.5), depth=False)
 
     def _on_key(self, event):
         k = event.key
