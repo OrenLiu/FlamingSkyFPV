@@ -48,22 +48,6 @@ def draw_menu_bar(ed):
                                hasattr(ed, "request_quit"))[0]:
                 ed.request_quit()
             imgui.end_menu()
-        imgui.same_line()
-        imgui.dummy(u(16), u(0))          # 与「文件」菜单拉开间距
-        imgui.same_line()
-        # 循环切换按钮（用户裁定替代下拉菜单）：点一下换下一个状态，
-        # 按钮文案显示当前状态
-        CP_MODES = ("index", "arrow")
-        CP_LABELS = {"index": "序号", "arrow": "箭头"}
-        cur = CP_MODES.index(ed.cp_display) if ed.cp_display in CP_MODES else 0
-        if imgui.button(f"检查点:{CP_LABELS[CP_MODES[cur % 2]]}"):
-            ed.cp_display = CP_MODES[(cur + 1) % 2]
-        imgui.same_line()
-        GZ_MODES = ("move", "rotate", "scale")
-        GZ_LABELS = {"move": "移动", "rotate": "旋转", "scale": "缩放"}
-        cur = GZ_MODES.index(ed.gizmo) if ed.gizmo in GZ_MODES else 0
-        if imgui.button(f"手柄:{GZ_LABELS[GZ_MODES[cur % 3]]}"):
-            ed.gizmo = GZ_MODES[(cur + 1) % 3]
         # 栏内读窗口高（菜单栏真实高度，含缩放）——面板据此下移
         ed._menu_h = imgui.get_window_height()
         imgui.end_main_menu_bar()
@@ -81,6 +65,20 @@ def draw_ref_bar(ed):
                 flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_MOVE
                 | imgui.WINDOW_NO_RESIZE | imgui.WINDOW_NO_COLLAPSE)
     imgui.set_cursor_pos((u(8), u(2)))
+    # 检查点/手柄循环切换按钮（用户裁定：与参考图工具同一行）——点一下
+    # 换下一个状态，按钮文案显示当前状态
+    CP_MODES = ("index", "arrow")
+    CP_LABELS = {"index": "序号", "arrow": "箭头"}
+    cur = CP_MODES.index(ed.cp_display) if ed.cp_display in CP_MODES else 0
+    if imgui.button(f"检查点:{CP_LABELS[CP_MODES[cur % 2]]}"):
+        ed.cp_display = CP_MODES[(cur + 1) % 2]
+    imgui.same_line()
+    GZ_MODES = ("move", "rotate", "scale")
+    GZ_LABELS = {"move": "移动", "rotate": "旋转", "scale": "缩放"}
+    cur = GZ_MODES.index(ed.gizmo) if ed.gizmo in GZ_MODES else 0
+    if imgui.button(f"手柄:{GZ_LABELS[GZ_MODES[cur % 3]]}"):
+        ed.gizmo = GZ_MODES[(cur + 1) % 3]
+    imgui.same_line()
     if imgui.button("添加参考图…", u(112), u(28)):
         ed.open_file_dialog("reference")
     # 作用域=选中的参考图，未选参考图时作用于全部；无参考图时控件无效果。
@@ -91,7 +89,7 @@ def draw_ref_bar(ed):
     # 入栈——多选/全部时 ("ref", uid) 键只能记 scope[0] 一份快照，语义不
     # 严谨；多/零个时直改不入栈
     single = len(scope) == 1
-    imgui.set_cursor_pos((u(160), u(7)))
+    imgui.set_cursor_pos((u(400), u(7)))
     imgui.text("参考图透明度")
     imgui.same_line()
     imgui.push_item_width(u(200))
