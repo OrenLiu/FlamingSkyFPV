@@ -107,16 +107,29 @@ class RaceState:
     （0.5s 长音）；
     racing 自终声起跳。发令期间（countdown 全程）机体距 takeoff 位移
     > FALSE_START_DIST（0.5m，用户裁定）→ dq 抢跑。
-    穿门只对「当前目标门」判定（其余门忽略）；圈序列 = [0..n-1] +
-    start_is_end 追加尾门 0（首门即末门，用户文件语义）。
+    穿门只对「当前目标门」判定（其余门忽略）。穿门序列为整场展平序列 _seq
+    （构造时按 laps 展开），_lap_marks 记录圈结算的穿门计数（1 起）。
+    start_is_end 语义（用户 2026-12-01 修正）：首门即每圈末门——首圈起步先穿
+    门 0，此后每圈 = 门 1..n-1 + 尾门 0，圈边界的一次门 0 穿越同时结算上一圈
+    并开始下一圈（不重复穿门起步）；末圈尾门穿越即完赛。非 start_is_end：
+    每圈 = 门 0..n-1，圈末门穿越结算一圈。
     """
 
     def __init__(self, geoms, laps, start_is_end, takeoff_pos, rng=None):
         self._geoms = list(geoms)
         self._laps = max(1, int(laps))
-        self._seq = list(range(len(self._geoms)))
-        if start_is_end and self._seq:
-            self._seq.append(0)
+        base = list(range(len(self._geoms)))
+        if start_is_end and base:
+            # 共享首门：整场 = [0] + (门1..n-1 + 尾门0) × laps；圈结算于
+            # 每块末尾（第 1+k·n 次穿越），末圈尾门=完赛
+            per_lap = base[1:] + [0]
+            self._seq = [0] + per_lap * self._laps
+            self._lap_marks = {1 + k * len(per_lap)
+                               for k in range(1, self._laps + 1)}
+        else:
+            self._seq = base * self._laps
+            self._lap_marks = {k * len(base)
+                               for k in range(1, self._laps + 1)}
         self._takeoff = tuple(float(v) for v in takeoff_pos[:3])
         self._rng = rng if rng is not None else random.Random()
         self.state = "idle"
@@ -159,17 +172,15 @@ class RaceState:
                 ev.append({"type": "beep", "final": True})
                 ev.append({"type": "race_start", "t": self._final_t})
         elif self.state == "racing":
-            # _seq 是「每圈序列」而 ptr 全局递增：对圈长取模回到圈内索引
-            # （laps=1 时取模恒等，多圈否则越界）
-            gi = self._ptr % len(self._seq)
-            origin, normal, verts = self._geoms[self._seq[gi]]
+            # _seq 为整场展平序列：ptr 即索引（无取模回绕）
+            cp = self._seq[self._ptr]
+            origin, normal, verts = self._geoms[cp]
             if self._prev is not None and crosses_forward(
                     self._prev, pos, origin, normal, verts):
-                cp = self._seq[gi]
                 self._ptr += 1
                 ev.append({"type": "gate", "cp": cp, "seq": self._ptr,
-                           "total": len(self._seq) * self._laps})
-                if self._ptr % len(self._seq) == 0:
+                           "total": len(self._seq)})
+                if self._ptr in self._lap_marks:
                     lap_time = sim_time - self._lap_t0
                     self._lap_t0 = sim_time
                     self.lap_times.append(lap_time)
@@ -184,17 +195,17 @@ class RaceState:
 
     @property
     def next_gate(self):
-        """当前目标门 cp 索引（racing 专用；其余态 None）"""
-        if self.state != "racing":
+        """当前目标门 cp 索引（racing 专用；其余态或已穿完 None）"""
+        if self.state != "racing" or self._ptr >= len(self._seq):
             return None
-        return self._seq[self._ptr % len(self._seq)]
+        return self._seq[self._ptr]
 
     @property
     def gate_progress(self):
         """(当前门序 1 起, 总门数)——HUD「下一门 i/n」"""
-        if self.state != "racing":
+        if self.state != "racing" or self._ptr >= len(self._seq):
             return None
-        return (self._ptr + 1, len(self._seq) * self._laps)
+        return (self._ptr + 1, len(self._seq))
 
     @property
     def laps(self):
