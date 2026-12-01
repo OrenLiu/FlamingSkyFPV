@@ -24,8 +24,15 @@ class EditorSelectScreen(Screen):
         imgui.begin("##editor_select", flags=flags)
         imgui.set_cursor_pos((w / 2 - u(120), h * 0.12))
         imgui.text("赛道编辑")
-        imgui.set_cursor_pos((w * 0.08, h * 0.24))
-        imgui.begin_child("##list", u(640), h * 0.62, border=True)
+        # 自适应布局（修重叠）：按钮列贴右缘固定宽，列表自适应占余宽——
+        # 窄窗下列表收窄而非与按钮列重叠（原 0.08w+640 固定宽 vs 0.55w
+        # 按钮列，窗口 <~1360px 即开始重叠且随变窄加深）
+        btn_w = u(200)
+        col_x = w - btn_w - u(24)               # 按钮列固定贴右
+        list_x = u(40)
+        list_w = max(u(240), col_x - u(24) - list_x)   # 列表铺满余宽
+        imgui.set_cursor_pos((list_x, h * 0.24))
+        imgui.begin_child("##list", list_w, h * 0.62, border=True)
         for info in self.projects:
             label = (f"{info.name}  ({info.pid})"
                      + ("" if info.valid else f"  [损坏: {info.error}]"))
@@ -40,7 +47,7 @@ class EditorSelectScreen(Screen):
             if not info.valid:
                 imgui.pop_style_color(1)
         imgui.end_child()
-        imgui.set_cursor_pos((w * 0.55, h * 0.24))
+        imgui.set_cursor_pos((col_x, h * 0.24))
         imgui.begin_group()
         if imgui.button("新建工程…", u(200), u(44)):
             self.dialog = ("new", {"pid": "", "name": "", "scene": None})
