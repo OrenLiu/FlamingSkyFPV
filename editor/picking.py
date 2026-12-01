@@ -217,14 +217,15 @@ def obb_segments(center, half, quat, col) -> list:
 
 
 def takeoff_segments(takeoff, selected) -> list:
-    """起飞标记：十字（1.2m）+ 朝向箭头。箭头指向机头前向
-    Ry(yaw)·(0,0,−1)——物理实测 track_loader 的 takeoff 四元数下无人机
-    出生朝向即该方向（曾误画 +Z 即反向 180°）；选中黄/未选白"""
+    """起飞标记：十字（1.2m）+ 朝向箭头。箭头指向机头前向 Ry(yaw)·(+X)——
+    physics/world.compose_camera_quat 权威事实：机头在渲染系为 +X（相机
+    以 Ry(−90°) 把 −Z 对到机头）。曾先后误画 +Z / −Z，各偏 90°；选中黄/
+    未选白"""
     x, y, z, yaw = takeoff
     q = glm.angleAxis(glm.radians(yaw), glm.vec3(0, 1, 0))
     col = (1.0, 0.9, 0.2, 1.0) if selected else (1, 1, 1, 0.9)
     cx = [(-0.6, 0, 0), (0.6, 0, 0), (0, 0, -0.6), (0, 0, 0.6)]
-    ar = [(0, 0, -2.0), (0.3, 0, -1.4), (0, 0, -2.0), (-0.3, 0, -1.4)]
+    ar = [(2.0, 0, 0), (1.4, 0, 0.3), (2.0, 0, 0), (1.4, 0, -0.3)]
     out = []
     pts = [glm.vec3(x, y, z) + q * glm.vec3(*p) for p in cx + ar]
     for a, b in [(0, 1), (2, 3), (4, 5), (6, 7)]:
