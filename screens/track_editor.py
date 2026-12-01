@@ -271,8 +271,11 @@ class TrackEditorScreen(Screen):
         r = getattr(self.app, "_scale_rect", None)
         if r is not None:
             return r
-        w, h = pygame.display.get_surface().get_size()
-        return (0, 0, w, h)
+        # 窗口化用 imgui io.display_size（App 由 VIDEORESIZE 事件维护的权威
+        # 值）：pygame surface 尺寸不随真实拖拽更新（app.py 已知坑），用它的
+        # 话 resize 后投影/标注会按旧窗口尺寸换算 → 序号/箭头偏移
+        io = imgui.get_io()
+        return (0.0, 0.0, io.display_size.x, io.display_size.y)
 
     def project_point(self, point):
         """世界点 → 屏幕（None=机后/视锥外）；供 UI 层共用"""
