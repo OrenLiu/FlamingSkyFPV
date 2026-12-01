@@ -18,7 +18,7 @@ from ui_scale import u
 from editor.commands import UndoStack, project_state
 from editor.generators import (GeneratorError, list_generators,
                                run_generator)
-from editor.picking import (axis_drag_t, axis_screen_hit, cam_quat,
+from editor.picking import (axis_drag_s, axis_screen_hit, cam_quat,
                             checkpoint_segments, obb_corners, obb_segments,
                             parse_obj_triangles, quantize, ray_obb,
                             ray_triangles, screen_angle, screen_rect_overlap,
@@ -839,14 +839,17 @@ class TrackEditorScreen(Screen):
                                           for o in objs},
                                 "tk0": tuple(self.proj.takeoff),
                                 "anchor": (anchor.x, anchor.y, anchor.z),
-                                "t0": self._axis_t(anchor, hit, pos),
+                                "s0": self._axis_s(anchor, hit, pos),
+                                "m0": tuple(pos),       # 缩放比例的屏幕基准
                                 "a0": None})
         return hit
 
-    def _axis_t(self, anchor, axis_name, pos):
-        """鼠标射线在手柄轴上的最近点参数 t（拖拽位移度量）"""
+    def _axis_s(self, anchor, axis_name, pos):
+        """鼠标射线在手柄轴上最近点的**轴向参数 s**（位移度量）。
+        不可用射线深度 t：轴指向相机时符号反转（拖反）、轴⊥视线时几乎
+        不动（拖不动）——见 editor/picking.axis_drag_s 推导。"""
         origin, d = self._ray(*pos)
-        return axis_drag_t(anchor, self.GIZMO_AXES[axis_name], origin, d)
+        return axis_drag_s(anchor, self.GIZMO_AXES[axis_name], origin, d)
 
     def _gizmo_motion(self, pos):
         """拖拽中：按模式应用变换（实时；松手才入撤销栈）"""
@@ -856,8 +859,8 @@ class TrackEditorScreen(Screen):
         ctrl = pygame.key.get_pressed()[pygame.K_LCTRL]
         objs = self._selected_transformables()
         if self.gizmo == "move":
-            t = self._axis_t(st["anchor"], st["axis"], pos)
-            delta = t - st["t0"]
+            s = self._axis_s(st["anchor"], st["axis"], pos)
+            delta = s - st["s0"]
             if ctrl:
                 delta = quantize(delta, CTRL_MOVE_STEP)
             for o in objs:
@@ -909,10 +912,20 @@ class TrackEditorScreen(Screen):
             if TAKEOFF_UID in self.selection and st["axis"] == "y":
                 self.proj.takeoff = (*st["tk0"][:3], st["tk0"][3] + deg)
         elif self.gizmo == "scale":
-            t = self._axis_t(st["anchor"], st["axis"], pos)
-            if abs(st["t0"]) < 1e-6:
+            # 缩放比例用屏幕距离比（鼠标到锚点投影的距离 / 起拖时距离）：
+            # 轴向参数 s 在锚点附近≈0 不可作分母，射线深度 t 的比值恒≈1
+            anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
+                                       tuple(self.cam_pos),
+                                       self.cam_quat_now(),
+                                       soup3D.proj_fov, self.view_rect())
+            if anchor_xy is None:
                 return
-            f = t / st["t0"]
+            d0 = math.hypot(st["m0"][0] - anchor_xy[0],
+                            st["m0"][1] - anchor_xy[1])
+            d1 = math.hypot(pos[0] - anchor_xy[0], pos[1] - anchor_xy[1])
+            if d0 < 2.0:
+                return                      # 起拖点贴锚点：比例无意义
+            f = d1 / d0
             for o in objs:
                 if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
                     continue

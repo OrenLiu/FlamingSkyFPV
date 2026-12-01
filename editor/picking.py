@@ -129,7 +129,8 @@ def screen_rect_overlap(a, b) -> bool:
 
 def axis_drag_t(anchor, axis, ray_o, ray_d) -> float:
     """两直线最近点：返回射线参数 t，使 ray_o+t·ray_d 距 axis 直线
-    （过 anchor 方向 axis）最近——手柄轴向拖拽的位移参数。平行回退 0。"""
+    （过 anchor 方向 axis）最近。注意这是**射线深度**，不是轴向位移——
+    手柄拖拽位移请用 axis_drag_s（t 仅作诊断/测试对照）。平行回退 0。"""
     w0 = glm.vec3(*ray_o) - glm.vec3(*anchor)
     a = glm.vec3(*axis)
     A = glm.dot(ray_d, ray_d)
@@ -141,6 +142,25 @@ def axis_drag_t(anchor, axis, ray_o, ray_d) -> float:
     if abs(denom) < 1e-12:
         return 0.0
     return (B * E - C * D) / denom
+
+
+def axis_drag_s(anchor, axis, ray_o, ray_d) -> float:
+    """两直线最近点：返回**轴直线参数 s**（anchor+s·axis 为轴上最近点）。
+    手柄移动拖拽的正确位移量——鼠标沿轴的屏幕方向移动时 s 跟随变化，
+    与相机在轴的哪一侧无关（射线深度 t 则在轴指向相机时符号反转、
+    轴⊥视线时几乎不动，不可作位移量）。驻点方程联立解：
+    s = (A·E − B·D)/(A·C − B²)。平行/退化回退 0。"""
+    w0 = glm.vec3(*ray_o) - glm.vec3(*anchor)
+    a = glm.vec3(*axis)
+    A = glm.dot(ray_d, ray_d)
+    B = glm.dot(ray_d, a)
+    C = glm.dot(a, a)
+    D = glm.dot(ray_d, w0)
+    E = glm.dot(a, w0)
+    denom = A * C - B * B
+    if abs(denom) < 1e-12:
+        return 0.0
+    return (A * E - B * D) / denom
 
 
 def screen_angle(px, py, ax, ay) -> float:
