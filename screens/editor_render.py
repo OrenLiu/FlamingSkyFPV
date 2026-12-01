@@ -4,11 +4,14 @@
 （与 race.project_marker 同式）。资源生命周期：enter/reload 创建、
 exit dispose；imgui 帧中禁止创建（App 约定）。"""
 import ctypes
+import logging
 
 import glm
+
+log = logging.getLogger(__name__)
 import pygame
 from OpenGL.GL import (glActiveTexture, glAttachShader, glBindBuffer,
-                       glBindVertexArray, glBlendFunc, glBufferData,
+                       glBindTexture, glBindVertexArray, glBlendFunc, glBufferData,
                        glBufferSubData, glCompileShader, glCreateProgram,
                        glCreateShader, glDeleteBuffers, glDeleteProgram,
                        glDeleteShader, glDeleteTextures, glDeleteVertexArrays,
@@ -188,7 +191,10 @@ class QuadPainter:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
             return True
-        except Exception:
+        except Exception as e:
+            # 打日志防哑失败（曾因漏 import glBindTexture 被 NameError
+            # 静默吞掉：贴图从未上传、参考图只剩选中线框）
+            log.warning("参考图纹理加载失败: %s: %s", path, e)
             self._tex = None
             return False
 
@@ -200,8 +206,9 @@ class QuadPainter:
         m = glm.translate(glm.mat4(1.0), glm.vec3(*center)) * glm.mat4(q) \
             * glm.scale(glm.mat4(1.0), glm.vec3(size[0], 1.0, size[1]))
         glUseProgram(self._prog)
+        vp = proj * view * m   # 存局部再 value_ptr（链式临时对象指针会失效）
         glUniformMatrix4fv(self._uVP, 1, GL_FALSE,
-                           glm.value_ptr(proj * view * m))
+                           glm.value_ptr(vp))
         glUniform1f(self._uOp, opacity)
         glBindVertexArray(self._vao)
         glEnable(GL_BLEND)
