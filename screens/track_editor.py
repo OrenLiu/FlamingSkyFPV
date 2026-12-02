@@ -64,6 +64,23 @@ def _restore3(o, t) -> None:
         o.pos, o.toward, o.size = t
 
 
+def _apply_gmeta(objs, pos, toward, scale) -> None:
+    """把组变换元数据 (pos, toward, scale) 施加到新生成的物件列表：
+    质心对齐 pos → toward 旋转（pos+toward 一起，绕对齐点）→ scale 等比
+    （size+pos）——编辑重生成保留整组缩放/旋转/位置。"""
+    c = glm.vec3(0.0)
+    for o in objs:
+        c += glm.vec3(*o.pos)
+    c /= len(objs)
+    q = glm.quat(*toward)
+    anchor = glm.vec3(*pos)
+    for o in objs:
+        o.toward = _qmul_tuple(q, tuple(o.toward))
+        p = anchor + q * ((glm.vec3(*o.pos) - c) * scale)
+        o.pos = (p.x, p.y, p.z)
+        o.size = tuple(v * scale for v in o.size)
+
+
 class TrackEditorScreen(Screen):
     def __init__(self, proj: Project):
         self.proj = proj
@@ -97,7 +114,6 @@ class TrackEditorScreen(Screen):
         self.invalid_gen_ids = []         # 解析失败的生成器（同上）
         self.dialog = None                # ("kind", payload) 弹窗状态
         self.filedlg = None               # FileDialog 常驻实例
-        self.gen_form = None              # 生成器弹窗表单值 (title, values)
         self.gen_op = None                # 生成器实时调参会话（Blender 式浮窗）
         self._dialog_prev = None          # 上一帧 dialog（弹窗会话切换基准）
         self.box_drag_rect = None         # 框选矩形（UI 画）
@@ -465,16 +481,19 @@ class TrackEditorScreen(Screen):
         return (c.x, c.y, c.z)
 
     def group_move(self, gid, delta) -> None:
-        """整组平移（面板组级位置编辑用）"""
+        """整组平移（面板组级位置编辑用）；组锚点同步"""
         d = glm.vec3(*delta)
         for o in self.group_members(gid):
             p = glm.vec3(*o.pos) + d
             o.pos = (p.x, p.y, p.z)
             self.apply_transform(o)
+        g = self._group(gid)
+        if g is not None:
+            g.pos = self.group_centroid(gid)
 
     def group_rotate(self, gid, q_rel) -> None:
         """整组绕质心旋转 q_rel：成员 pos/toward 同步，组朝向一并更新
-        （组的共用局部坐标系随之转动）"""
+        （组的共用局部坐标系随之转动），锚点保持=质心"""
         c = glm.vec3(*self.group_centroid(gid))
         for o in self.group_members(gid):
             o.toward = _qmul_tuple(q_rel, tuple(o.toward))
@@ -484,16 +503,21 @@ class TrackEditorScreen(Screen):
         g = self._group(gid)
         if g is not None:
             g.toward = _qmul_tuple(q_rel, tuple(g.toward))
+            g.pos = self.group_centroid(gid)
 
     def group_scale(self, gid, f: float) -> None:
         """整组等比缩放：size 全分量 ×f、位置绕组质心缩放（单轴缩放对
-        生成器组无效——组只能整体缩放）"""
+        生成器组无效——组只能整体缩放）；组累计缩放因子同步"""
         c = glm.vec3(*self.group_centroid(gid))
         for o in self.group_members(gid):
             o.size = tuple(max(0.05, v * f) for v in o.size)
             p = c + (glm.vec3(*o.pos) - c) * f
             o.pos = (p.x, p.y, p.z)
             self.apply_transform(o)
+        g = self._group(gid)
+        if g is not None:
+            g.scale = max(0.05, g.scale * f)
+            g.pos = self.group_centroid(gid)
 
     def select_only(self, uid):
         self.selection = self._expand_uid(uid)
@@ -621,49 +645,13 @@ class TrackEditorScreen(Screen):
         for uid in list(self.selection):
             self.remove_uid(uid)
 
-    def run_generator_group(self, gid, gen_id, params):
-        """执行生成器：gid=None 新建组（分配新 gid）；否则替换该组全部成员。
-        返回错误字符串（成功 None）。整组替换=一个撤销单元（spec §3.2）。"""
-        self.close_gen_op()              # 新操作：先收口实时调参会话
-        gd = next((g for g in self.asset_gens if g.id == gen_id), None)
-        if gd is None:
-            return f"生成器不存在: {gen_id}"
-        try:
-            out = run_generator(gd, params)
-        except GeneratorError as e:
-            return str(e)
-        new_models = out["models"]
-        new_cps = out["checkpoint"]
-        if not new_models and not new_cps:
-            return "生成器未产出任何物件"
-        new_gid = gid or f"g{next(self._uid_seq)}"
-        for o in new_models + new_cps:
-            o.uid = next(self._uid_seq)
-            o.gid = new_gid
-
-        def _apply():
-            if gid is not None:                 # 替换旧组成员
-                self.proj.models = [m for m in self.proj.models
-                                    if m.gid != gid]
-                self.proj.checkpoints = [c for c in self.proj.checkpoints
-                                         if c.gid != gid]
-                self.proj.generators = [g for g in self.proj.generators
-                                        if g.gid != gid]
-            self.proj.generators.append(GenGroup(gid=new_gid, id=gen_id,
-                                                 params=dict(params)))
-            self.proj.models += new_models
-            self.proj.checkpoints += new_cps
-            self.rebuild_render_models()
-        self.undo.commit(self.proj, "生成器生成", _apply)
-        self.selection = {o.uid for o in new_models + new_cps}
-        return None
-
     # ---- 生成器实时调参（Blender 式操作面板）----
     def start_gen_op(self, gen_id, anchor):
         """视口点击落点后启动生成器调参会话：默认参数先出一版（产物 pos
         质心 XZ 对齐落点），左下角浮窗（editor_ui.draw_gen_op_panel）随调
         随重生成；返回错误字符串（成功 None）。会话期间的改动不入撤销栈，
         结束时（close_gen_op）并成一个撤销单元。"""
+        self.close_gen_op()              # 新操作：先收口进行中的会话
         gd = next((g for g in self.asset_gens if g.id == gen_id), None)
         if gd is None:
             return f"生成器不存在: {gen_id}"
@@ -675,10 +663,32 @@ class TrackEditorScreen(Screen):
             self.gen_op = None           # 首次生成就失败：不留会话
         return err
 
+    def start_gen_op_edit(self, gid):
+        """编辑既有组参数的调参会话（用户裁定：与新建同款左下角浮窗，
+        不再走中间大弹窗）：以组当前参数预填、不立即重生成（产物已在），
+        改参才重生成；重生成保留整组变换——会话启动时捕获组元数据
+        gmeta=(pos, toward, scale)。返回错误字符串（成功 None）。"""
+        self.close_gen_op()              # 新操作：先收口进行中的会话
+        grp = self._group(gid)
+        if grp is None:
+            return f"组不存在: {gid}"
+        gd = next((g for g in self.asset_gens if g.id == grp.id), None)
+        if gd is None:
+            return f"生成器不存在: {grp.id}"
+        values = default_params(gd)      # 默认参数垫底（存档缺 key 容错）
+        values.update(grp.params)
+        self.gen_op = {"gen": gd, "gid": gid, "anchor": None, "values": values,
+                       "gmeta": (tuple(grp.pos), tuple(grp.toward),
+                                 float(grp.scale)),
+                       "before": project_state(self.proj), "err": None}
+        return None
+
     def regen_gen_op(self):
         """调参会话重生成：整组替换旧成员（不动撤销栈——整段会话归
         close_gen_op 收口）。失败保留上一版产物并记 op["err"]（浮窗内
-        提示），返回错误字符串（成功 None）。"""
+        提示），返回错误字符串（成功 None）。编辑会话（有 gmeta）时新
+        产物施加组变换（缩放/旋转/位置全保留）；新建会话维持 XZ 落点
+        对齐。"""
         op = self.gen_op
         if op is None:
             return None
@@ -693,16 +703,22 @@ class TrackEditorScreen(Screen):
             return op["err"]
         op["err"] = None
         objs = models + cps
-        # 落点对齐：产物 pos 质心（仅 XZ）平移到点击点——Y 是脚本给出的
-        # 高度（门高等），若连 Y 一并按质心拉平会把结构埋进地里
-        dx = op["anchor"][0] - sum(o.pos[0] for o in objs) / len(objs)
-        dz = op["anchor"][2] - sum(o.pos[2] for o in objs) / len(objs)
         gid = op["gid"] or f"g{next(self._uid_seq)}"
         op["gid"] = gid
+        gmeta = op.get("gmeta")
+        if gmeta is not None:
+            # 编辑会话：整组变换保留——质心对齐锚点，再旋转/等比
+            _apply_gmeta(objs, *gmeta)
+        else:
+            # 新建：落点对齐（仅 XZ）——Y 是脚本给出的高度（门高等），
+            # 若连 Y 一并按质心拉平会把结构埋进地里
+            dx = op["anchor"][0] - sum(o.pos[0] for o in objs) / len(objs)
+            dz = op["anchor"][2] - sum(o.pos[2] for o in objs) / len(objs)
+            for o in objs:
+                o.pos = (o.pos[0] + dx, o.pos[1], o.pos[2] + dz)
         for o in objs:
             o.uid = next(self._uid_seq)
             o.gid = gid
-            o.pos = (o.pos[0] + dx, o.pos[1], o.pos[2] + dz)
         # 整组替换 + 登记/更新参数组（中途保存也一致）
         self.proj.models = [m for m in self.proj.models if m.gid != gid] \
             + models
@@ -712,10 +728,13 @@ class TrackEditorScreen(Screen):
         if grp is not None:
             grp.id = op["gen"].id
             grp.params = dict(op["values"])
-            grp.toward = (1.0, 0.0, 0.0, 0.0)   # 重生成回脚本布局：组朝向复位
+            # toward/scale 不动（编辑会话保留变换；新建会话恒默认值）
         else:
             self.proj.generators.append(GenGroup(gid=gid, id=op["gen"].id,
                                                  params=dict(op["values"])))
+        g = self._group(gid)
+        if g is not None:
+            g.pos = self.group_centroid(gid)   # 锚点=当前质心（防漂移）
         self.rebuild_render_models()
         self.selection = {o.uid for o in objs}
         return None
@@ -781,6 +800,9 @@ class TrackEditorScreen(Screen):
                         gid_map[og] = f"g{next(self._uid_seq)}"
                         gc = copy.deepcopy(groups[og])
                         gc.gid = gid_map[og]
+                        # 组锚点随粘贴平移（与新成员质心一致）
+                        gp = glm.vec3(*gc.pos) - glm.vec3(*anchor) + base
+                        gc.pos = (gp.x, gp.y, gp.z)
                         self.proj.generators.append(gc)
                     n.gid = gid_map[og]
                 else:
@@ -843,12 +865,11 @@ class TrackEditorScreen(Screen):
 
     def commit_group_edit(self, key):
         """组级面板编辑（位置/姿态/整体缩放）失焦的撤销入栈：panel_before
-        里存的是 {"state": 编辑前的工程快照, "scale": 缩放显示值}；相等
-        （无实际变化）push 自行丢弃"""
-        sess = self.panel_before.pop(key, None)
-        if sess is not None:
-            self.undo.push("改组参数", sess["state"],
-                           project_state(self.proj))
+        里存的是编辑前的工程快照（组面板 _grp_before / 单件组员 _begin
+        登记，覆盖组元数据）；相等（无实际变化）push 自行丢弃"""
+        state = self.panel_before.pop(key, None)
+        if state is not None:
+            self.undo.push("改组参数", state, project_state(self.proj))
 
     # ---- 保存/导出/退出（Task 16）----
     @property
@@ -1167,14 +1188,16 @@ class TrackEditorScreen(Screen):
                          float(o.yaw) if isinstance(o, ReferenceObj)
                          else tuple(o.toward), tuple(o.size))
                  for o in objs}
-        # 组朝向起点（旋转时绝对重算 GenGroup.toward 用）
-        gq0 = {}
+        # 组元数据起点（拖拽中绝对重算 GenGroup 的 pos/toward/scale——
+        # 组变换全程留痕，编辑重生成才能保留）
+        g0 = {}
         for o in objs:
             gid = getattr(o, "gid", None)
-            if gid is not None and gid not in gq0:
+            if gid is not None and gid not in g0:
                 g = self._group(gid)
                 if g is not None:
-                    gq0[gid] = tuple(g.toward)
+                    g0[gid] = (tuple(g.pos), tuple(g.toward),
+                               float(g.scale))
         if self.gizmo_space == "local":
             apply_axes = {}
             for o in objs:
@@ -1192,7 +1215,7 @@ class TrackEditorScreen(Screen):
                                 "axes": {k: (v.x, v.y, v.z)
                                          for k, v in axes.items()},
                                 "apply_axes": apply_axes,
-                                "gq0": gq0,
+                                "g0": g0,
                                 "before": project_state(self.proj),
                                 "snap0": snap0,
                                 "tk0": tuple(self.proj.takeoff),
@@ -1237,6 +1260,10 @@ class TrackEditorScreen(Screen):
                 self.apply_transform(o)
             self._move_takeoff(st, glm.vec3(
                 *st["apply_axes"][TAKEOFF_UID][axis_name]) * delta)
+            for gid in st["g0"]:             # 组锚点跟随（重生成保留位置）
+                g = self._group(gid)
+                if g is not None:
+                    g.pos = self.group_centroid(gid)
         elif self.gizmo == "rotate":
             anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
                                        tuple(self.cam_pos),
@@ -1270,7 +1297,7 @@ class TrackEditorScreen(Screen):
                         o.yaw = q0 + deg
                     continue
                 gid = getattr(o, "gid", None)
-                if gid is not None and gid in st["gq0"]:
+                if gid is not None and gid in st["g0"]:
                     # 生成器组成员=刚体：绕锚点公转（pos+toward 一起变换），
                     # 局部/全局一致——拖组框架时轴即组局部轴
                     qd = glm.angleAxis(glm.radians(deg),
@@ -1294,12 +1321,14 @@ class TrackEditorScreen(Screen):
                                   * (glm.vec3(*st["snap0"][o.uid][0])
                                      - anchor))
                 self.apply_transform(o)
-            # 组朝向同步更新（从 gq0 绝对重算——组的共用局部坐标系随转）
+            # 组朝向/锚点同步更新（从 g0 绝对重算——组的共用局部坐标系
+            # 随转；锚点重算质心，公转绕的锚点未必是组质心）
             qd = glm.angleAxis(glm.radians(deg), glm.normalize(axis))
-            for gid, gq0t in st["gq0"].items():
+            for gid, meta in st["g0"].items():
                 g = self._group(gid)
                 if g is not None:
-                    g.toward = _qmul_tuple(qd, gq0t)
+                    g.toward = _qmul_tuple(qd, meta[1])
+                    g.pos = self.group_centroid(gid)
             # 起飞标记旋转只取 yaw 分量（x/z 轴旋转对 yaw 无意义，忽略）；
             # 从 tk0 绝对重算（简报原样加在当前值上，多次 motion 会累加漂移）
             if TAKEOFF_UID in self.selection and axis_name == "y":
@@ -1334,6 +1363,11 @@ class TrackEditorScreen(Screen):
                     p0 = glm.vec3(*st["snap0"][o.uid][0])
                     o.pos = tuple(anchor + (p0 - anchor) * f)
                     self.apply_transform(o)
+                for gid, meta in st["g0"].items():   # 组缩放/锚点留痕
+                    g = self._group(gid)
+                    if g is not None:
+                        g.scale = max(0.05, meta[2] * f)
+                        g.pos = self.group_centroid(gid)
                 if TAKEOFF_UID in self.selection:   # 起飞位姿：仅位置缩放
                     tp = anchor + (glm.vec3(*st["tk0"][:3]) - anchor) * f
                     self.proj.takeoff = (tp.x, tp.y, tp.z, st["tk0"][3])
@@ -1345,7 +1379,7 @@ class TrackEditorScreen(Screen):
                     continue
                 s0 = st["snap0"][o.uid][2]
                 gid = getattr(o, "gid", None)
-                if gid is not None and gid in st["gq0"]:
+                if gid is not None and gid in st["g0"]:
                     # 组：全分量 ×f + 位置绕锚点缩放
                     if ctrl:
                         o.size = tuple(max(0.05, quantize(v * f, 0.1))
@@ -1369,6 +1403,11 @@ class TrackEditorScreen(Screen):
                     else max(0.05, s0[idx] * f)
                 o.size = s0[:idx] + (v,) + s0[idx + 1:]
                 self.apply_transform(o)
+            for gid, meta in st["g0"].items():   # 组缩放/锚点留痕
+                g = self._group(gid)
+                if g is not None:
+                    g.scale = max(0.05, meta[2] * f)
+                    g.pos = self.group_centroid(gid)
 
     def _move_takeoff(self, st, delta):
         """选中含起飞标记时，移动同步 takeoff（从 tk0 绝对重算；旋转仅取

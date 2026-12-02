@@ -10,7 +10,6 @@ import imgui
 from ui_scale import u
 
 from editor.commands import project_state
-from editor.generators import default_params
 from project_store import (_PID_RE, CheckpointObj, ModelObj, import_asset)
 from screens.track_editor import TAKEOFF_UID, snap3
 
@@ -24,8 +23,8 @@ def draw_ui(ed):
     draw_cp_markers(ed)          # 序号/箭头屏幕标注（背景层）
     if ed.box_drag_rect:         # 框选矩形（背景层，Task 11 记录）
         _draw_box_rect(ed)
-    draw_gen_dialog(ed)          # 生成器改参弹窗（Task 14；新建流程已改走 gen_op）
-    draw_gen_op_panel(ed)        # 生成器实时调参浮窗（左下角，Blender 式）
+    draw_gen_op_panel(ed)        # 生成器实时调参浮窗（左下角，Blender 式；
+                                 # 新建与编辑既有组同款，用户裁定）
     draw_file_dialog(ed)         # 文件选择器（参考图/贴图选图，Task 15）
     draw_popups(ed)              # 保存/导出/退出/错误弹窗（Task 16）
 
@@ -280,19 +279,19 @@ def _sole_group_gid(objs) -> "str | None":
         else None
 
 
-def _grp_sess(ed, gid):
-    """组级编辑会话（首帧建立）：{state: 编辑前工程快照, scale: 缩放显示值}"""
+def _grp_before(ed, gid) -> None:
+    """组级编辑会话首帧登记：panel_before 存编辑前的工程快照（失焦时
+    commit_group_edit 入撤销栈）"""
     key = ("grp", gid)
-    sess = ed.panel_before.get(key)
-    if sess is None:
-        sess = {"state": project_state(ed.proj), "scale": 1.0}
-        ed.panel_before[key] = sess
-    return sess
+    if key not in ed.panel_before:
+        ed.panel_before[key] = project_state(ed.proj)
 
 
 def _draw_group_panel(ed, gid, objs):
     """选中一个生成器组的面板：件数 + 生成器卡片（改参重生成入口）+
-    组级变换（位置=质心 / 姿态=组朝向 / 整体缩放——单轴对组无效）。"""
+    组级变换（位置=质心 / 姿态=组朝向 / 整体缩放=组累计因子——单轴对组
+    无效）。三控件均经 group_move/rotate/scale 辅助，组元数据全程同步
+    （编辑重生成保留变换）。"""
     grp = next((g for g in ed.proj.generators if g.gid == gid), None)
     imgui.text(f"生成器组：{len(objs)} 件")
     _draw_generator_card(ed, objs[0])
@@ -303,7 +302,7 @@ def _draw_group_panel(ed, gid, objs):
     c = ed.group_centroid(gid)
     changed, v = imgui.input_float3("位置", *c, format="%.2f")
     if changed:
-        _grp_sess(ed, gid)
+        _grp_before(ed, gid)
         ed.group_move(gid, (v[0] - c[0], v[1] - c[1], v[2] - c[2]))
     if imgui.is_item_deactivated_after_edit():
         ed.commit_group_edit(key)
@@ -312,21 +311,16 @@ def _draw_group_panel(ed, gid, objs):
     e = glm.degrees(glm.eulerAngles(q))            # (pitch, yaw, roll)
     changed, ev = imgui.input_float3("姿态°", *e)
     if changed:
-        _grp_sess(ed, gid)
+        _grp_before(ed, gid)
         qn = glm.quat(glm.radians(glm.vec3(*ev)))
         ed.group_rotate(gid, qn * glm.inverse(q))
     if imgui.is_item_deactivated_after_edit():
         ed.commit_group_edit(key)
-    # 整体缩放：显示值=会话内累计因子（相对会话起点 1.0）
-    sess = ed.panel_before.get(key)
-    changed, sv = imgui.input_float("整体缩放",
-                                    sess["scale"] if sess else 1.0,
-                                    step=0.1)
-    if changed:
-        sess = _grp_sess(ed, gid)
-        if sv > 0.05 and sess["scale"] > 0.05:
-            ed.group_scale(gid, sv / sess["scale"])
-        sess["scale"] = sv
+    # 整体缩放：显示组累计因子（绝对值），按比值施加
+    changed, sv = imgui.input_float("整体缩放", grp.scale, step=0.1)
+    if changed and sv > 0.05:
+        _grp_before(ed, gid)
+        ed.group_scale(gid, sv / grp.scale)
     if imgui.is_item_deactivated_after_edit():
         ed.commit_group_edit(key)
     if imgui.button("删除所选", u(120), u(28)):
@@ -345,17 +339,39 @@ def _draw_single_obj(ed, o):
         imgui.text(f"参考图：{o.file}")
     # 数值编辑撤销（三控件共用一份会话快照）：首帧 changed 记快照到
     # ed.panel_before，widget 失焦（is_item_deactivated_after_edit）时入栈
-    # ——changed 与 deactivated 不同帧，不可同帧判与
-    key = ("obj", o.uid)
+    # ——changed 与 deactivated 不同帧，不可同帧判与。
+    # 生成器组成员（单成员组才可达此面板）：变换改走组辅助，组元数据
+    # （pos/toward/scale）全程同步（编辑重生成保留变换），撤销用工程
+    # 快照会话（覆盖组元数据）而非 snap3 三槽
+    gid = getattr(o, "gid", None)
+    key = ("gobj", o.uid) if gid is not None else ("obj", o.uid)
+
+    def _begin():
+        if key not in ed.panel_before:
+            ed.panel_before[key] = project_state(ed.proj)
+
+    def _end():
+        state = ed.panel_before.pop(key, None)
+        if state is not None:
+            ed.undo.push("改组参数", state, project_state(ed.proj))
+
     changed, v = imgui.input_float3("位置", *o.pos, format="%.2f")
     if changed:
-        ed.panel_before.setdefault(key, snap3(o))
-        o.pos = tuple(v)
-        ed.apply_transform(o)
+        if gid is None:
+            ed.panel_before.setdefault(key, snap3(o))
+            o.pos = tuple(v)
+            ed.apply_transform(o)
+        else:
+            _begin()
+            ed.group_move(gid, (v[0] - o.pos[0], v[1] - o.pos[1],
+                               v[2] - o.pos[2]))
     if imgui.is_item_deactivated_after_edit():
-        snap = ed.panel_before.pop(key, None)
-        if snap is not None:
-            ed.commit_obj_transform(o, snap)
+        if gid is None:
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
+        else:
+            _end()
     # 姿态（欧拉度）：参考图无 toward（贴地，朝向走下方 yaw 控件），跳过
     # （简报裸 glm.quat(*o.toward) 对参考图 AttributeError——实现修正）
     if not isinstance(o, ReferenceObj):
@@ -363,14 +379,22 @@ def _draw_single_obj(ed, o):
         e = glm.degrees(glm.eulerAngles(q))       # (pitch, yaw, roll)
         changed, ev = imgui.input_float3("姿态°", *e)
         if changed:
-            ed.panel_before.setdefault(key, snap3(o))
             qn = glm.quat(glm.radians(glm.vec3(*ev)))
-            o.toward = (qn.w, qn.x, qn.y, qn.z)
-            ed.apply_transform(o)
+            if gid is None:
+                ed.panel_before.setdefault(key, snap3(o))
+                o.toward = (qn.w, qn.x, qn.y, qn.z)
+                ed.apply_transform(o)
+            else:
+                # 增量旋转＝组旋转：成员朝向落到 qn、组朝向同步
+                _begin()
+                ed.group_rotate(gid, qn * glm.inverse(q))
         if imgui.is_item_deactivated_after_edit():
-            snap = ed.panel_before.pop(key, None)
-            if snap is not None:
-                ed.commit_obj_transform(o, snap)
+            if gid is None:
+                snap = ed.panel_before.pop(key, None)
+                if snap is not None:
+                    ed.commit_obj_transform(o, snap)
+            else:
+                _end()
     # 姿态° 与尺寸/缩放：input_float3 无 step 形参（pyimgui 2.0 实测
     # TypeError）——简报的 step=1.0/step=0.1 为无效关键字，实现裁定删去
     n = 2 if isinstance(o, CheckpointObj) else 3
@@ -384,40 +408,28 @@ def _draw_single_obj(ed, o):
             snap = ed.panel_before.pop(key, None)
             if snap is not None:
                 ed.commit_obj_transform(o, snap)
+    elif gid is not None:
+        # 生成器组成员：单轴缩放无效——只提供整体等比缩放（组累计因子）
+        grp = ed._group(gid)
+        if grp is not None:
+            changed, sv = imgui.input_float("整体缩放", grp.scale, step=0.1)
+            if changed and sv > 0.05:
+                _begin()
+                ed.group_scale(gid, sv / grp.scale)
+            if imgui.is_item_deactivated_after_edit():
+                _end()
     else:
-        if getattr(o, "gid", None):
-            # 生成器组成员：单轴缩放无效——只提供整体等比缩放（会话内
-            # 显示值=相对会话起点的累计因子，改值即按比值施加）
-            gkey = ("gscale", o.uid)
-            disp = ed.panel_before.get(gkey)
-            changed, sv = imgui.input_float("整体缩放",
-                                            disp[1] if disp else 1.0,
-                                            step=0.1)
-            if changed:
-                if disp is None:
-                    disp = (snap3(o), 1.0)
-                    ed.panel_before[gkey] = disp
-                if sv > 0.05 and disp[1] > 0.05:
-                    f = sv / disp[1]
-                    o.size = tuple(max(0.05, v * f) for v in o.size)
-                    ed.apply_transform(o)
-                ed.panel_before[gkey] = (disp[0], sv)
-            if imgui.is_item_deactivated_after_edit():
-                snap = ed.panel_before.pop(gkey, None)
-                if snap is not None:
-                    ed.commit_obj_transform(o, snap[0])
-        else:
-            changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
-                                             *(o.size + (1.0,) * (3 - n))[:3],
-                                             format="%.2f")
-            if changed:
-                ed.panel_before.setdefault(key, snap3(o))
-                o.size = tuple(sv[:n])
-                ed.apply_transform(o)
-            if imgui.is_item_deactivated_after_edit():
-                snap = ed.panel_before.pop(key, None)
-                if snap is not None:
-                    ed.commit_obj_transform(o, snap)
+        changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
+                                         *(o.size + (1.0,) * (3 - n))[:3],
+                                         format="%.2f")
+        if changed:
+            ed.panel_before.setdefault(key, snap3(o))
+            o.size = tuple(sv[:n])
+            ed.apply_transform(o)
+        if imgui.is_item_deactivated_after_edit():
+            snap = ed.panel_before.pop(key, None)
+            if snap is not None:
+                ed.commit_obj_transform(o, snap)
     # 材质替换（模型）
     if isinstance(o, ModelObj) and o.type in ed.barrier_defs:
         _draw_texture_editor(ed, o)
@@ -468,8 +480,10 @@ def _draw_generator_card(ed, o):
     imgui.text(f"生成器：{gd.name if gd else g.id}")
     imgui.text(f"组 {g.gid}")
     if imgui.button("编辑参数并重新生成…", u(180), u(28)):
-        ed.close_gen_op()        # 新操作：先收口实时调参会话
-        ed.dialog = ("gen_params", {"gid": g.gid})
+        # 与新建同款左下角实时调参浮窗（用户裁定，替代中间大弹窗）
+        err = ed.start_gen_op_edit(g.gid)
+        if err:
+            ed.dialog = ("error", {"msg": err})
 
 
 def draw_object_bar(ed):
@@ -547,51 +561,6 @@ def _draw_gen_params(gd, values):
     return changed_any
 
 
-def draw_gen_dialog(ed):
-    """生成器改参弹窗（gen_params：改既有组参数并重生成，spec §3.2）。
-    新建组的流程已改为 Blender 式实时调参（物件栏点选→视口落点→左下角
-    浮窗，见 draw_gen_op_panel）。"""
-    if not isinstance(ed.dialog, tuple):
-        return
-    kind, payload = ed.dialog
-    if kind != "gen_params":
-        return
-    grp = next((g for g in ed.proj.generators
-                if g.gid == payload["gid"]), None)
-    gd = next((g for g in ed.asset_gens if grp and g.id == grp.id), None)
-    if grp is None or gd is None:
-        ed.dialog = None
-        return
-    title = f"重新生成：{gd.name}（组 {grp.gid}）"
-    imgui.open_popup(title)
-    if imgui.begin_popup_modal(title, flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
-        # 表单值跨帧保存（实现修正）：imgui 即时模式每帧重绘，若每帧从
-        # 组参数/默认值重建 values，用户当帧输入下一帧即被重置。挂在
-        # ed.gen_form=(title, values)，弹窗会话（title 不同=另开一窗）
-        # 切换时初始化一次；取消/生成时置 None——同窗再开回到组参数。
-        # 初值以默认参数垫底再覆盖组参数：存档早于 config.json 改版时
-        # 缺 key 不至 KeyError（多余旧键原样保留）
-        sess = getattr(ed, "gen_form", None)
-        if sess is None or sess[0] != title:
-            base = default_params(gd)
-            base.update(grp.params)
-            sess = (title, base)
-            ed.gen_form = sess
-        values = sess[1]
-        _draw_gen_params(gd, values)
-        if imgui.button("生成", u(100), u(30)):
-            imgui.close_current_popup()      # 显式关 modal，防 imgui 栈残留
-            err = ed.run_generator_group(payload["gid"], gd.id, values)
-            ed.dialog = ("error", {"msg": err}) if err else None
-            ed.gen_form = None
-        imgui.same_line()
-        if imgui.button("取消", u(100), u(30)):
-            imgui.close_current_popup()
-            ed.dialog = None
-            ed.gen_form = None
-        imgui.end_popup()
-
-
 def draw_gen_op_panel(ed):
     """左下角生成器实时调参浮窗（Blender 式，用户裁定）：物件栏点生成器
     →视口点落点后出现；参数改动即时重生成（regen_gen_op，实时可览），
@@ -610,8 +579,11 @@ def draw_gen_op_panel(ed):
     imgui.begin("生成器调参##genop",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE
                 | imgui.WINDOW_NO_COLLAPSE)
-    ax, _, az = op["anchor"]
-    imgui.text(f"{gd.name}（落点 {ax:.1f}, {az:.1f}）")
+    if op.get("gmeta") is not None:         # 编辑既有组：不显示落点
+        imgui.text(f"{gd.name}（编辑组 {op['gid']}）")
+    else:
+        ax, _, az = op["anchor"]
+        imgui.text(f"{gd.name}（落点 {ax:.1f}, {az:.1f}）")
     imgui.separator()
     if _draw_gen_params(gd, op["values"]):
         ed.regen_gen_op()         # 实时重生成（失败见下方红字，保留上一版）
@@ -742,16 +714,14 @@ def draw_file_dialog(ed):
 def draw_popups(ed):
     """弹窗分派：save_as / export / quit_confirm / error（spec §6）。
     ed.dialog=(kind, payload)；文本输入状态存 payload。"""
-    # 会话切换清理（Task 14 遗留，控制器裁定）：离开一个弹窗会话（dialog
-    # 关闭或 kind 变化）时清旧残留——gen_form（生成器表单值）与 filedlg
-    # （FileDialog 实例，含 picked 点选残留）；从 None 新开不清（当帧其他
-    # 绘制函数刚初始化的会话不能拆）
+    # 会话切换清理：离开一个弹窗会话（dialog 关闭或 kind 变化）时清旧
+    # 残留 filedlg（FileDialog 实例，含 picked 点选残留）；从 None 新开
+    # 不清（当帧其他绘制函数刚初始化的会话不能拆）
     prev = getattr(ed, "_dialog_prev", None)
     if prev is not None:
         prev_kind = prev[0] if isinstance(prev, tuple) else None
         cur_kind = ed.dialog[0] if isinstance(ed.dialog, tuple) else None
         if cur_kind != prev_kind:
-            ed.gen_form = None
             ed.filedlg = None
     ed._dialog_prev = ed.dialog
     if not isinstance(ed.dialog, tuple):

@@ -16,12 +16,15 @@ log = logging.getLogger(__name__)
 @dataclass
 class GenGroup:
     """生成器组：gid=组标识（工程内唯一），id=barrier/generators 下生成器。
-    toward=组朝向 (w,x,y,z)：组的共用局部坐标系基准（整组旋转时同步更新，
-    旧档缺字段回退单位四元数）"""
+    组变换元数据（编辑重生成时保留整组缩放/旋转/位置）：
+    toward=组朝向 (w,x,y,z)（共用局部坐标系基准，整组旋转时同步更新）；
+    pos=组锚点（质心）；scale=组累计缩放因子。旧档缺字段均回退默认。"""
     gid: str
     id: str
     params: dict = field(default_factory=dict)
     toward: tuple = (1.0, 0.0, 0.0, 0.0)
+    pos: tuple = (0.0, 0.0, 0.0)
+    scale: float = 1.0
 
 
 @dataclass
@@ -145,7 +148,10 @@ def load_project(pid: str, root="project") -> Project:
                                         params=dict(g.get("params", {})),
                                         toward=_vec(g.get("toward",
                                                           (1, 0, 0, 0)), 4,
-                                                    "toward"))
+                                                    "toward"),
+                                        pos=_vec(g.get("pos", (0, 0, 0)), 3,
+                                                 "pos"),
+                                        scale=float(g.get("scale", 1.0)))
                                for g in data.get("generators", [])],
                    models=[parse_model_entry(e) for e in data.get("models", [])],
                    checkpoints=[parse_checkpoint_entry(e)
@@ -165,7 +171,8 @@ def save_project(proj: Project, root="project") -> None:
             "takeoff": list(proj.takeoff),
             "start_is_end": proj.start_is_end,
             "generators": [{"gid": g.gid, "id": g.id, "params": g.params,
-                            "toward": list(g.toward)}
+                            "toward": list(g.toward), "pos": list(g.pos),
+                            "scale": g.scale}
                            for g in proj.generators],
             "models": [model_entry(m) for m in proj.models],
             "checkpoint": [checkpoint_entry(c) for c in proj.checkpoints],
