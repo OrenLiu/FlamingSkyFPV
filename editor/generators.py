@@ -4,7 +4,18 @@
 脚本契约：gen.py 顶层定义 generate(params) -> dict，键 "models"/"checkpoint"
 为条目列表，条目 schema 与 track config 完全一致。执行类比 shaderpacks
 （importlib 本地加载，不做沙箱——本地用户脚本信任先例）。
-模块缓存按 (路径, mtime_ns+size)：脚本改后重跑即生效，无需重启。"""
+模块缓存按 (路径, mtime_ns+size)：脚本改后重跑即生效，无需重启。
+
+参数类型全集（config.json 的 params[] 各条目 "type" 取值）：
+  type    值类型                 编辑器控件        default 示例      专属字段
+  int     整数                   数字输入(取整)    3                 min/max/step
+  float   浮点                   数字输入          3.0               min/max/step
+  bool    布尔                   勾选框            true              —
+  enum    枚举值(字符串)         下拉框            "a"               options(见下)
+  color   [r,g,b] 0.0-1.0 浮点   色板              [0.2, 0.5, 1.0]   —
+  text    字符串                 文本框            "文字"             —
+  file    文件路径字符串         文本框+浏览按钮   "/path/to/file"   —
+enum 的 options 为 [["值", "显示名"], …]；min/max/step 仅数值类型生效。"""
 import importlib.util
 import json
 import logging
@@ -24,7 +35,7 @@ class GeneratorError(Exception):
 class ParamDef:
     key: str
     label: str
-    type: str            # int / float / enum / bool
+    type: str            # int / float / enum / bool / color / text / file
     default: object
     min: float = None
     max: float = None
@@ -41,13 +52,25 @@ class GeneratorDef:
 
 def _parse_param(e: dict) -> ParamDef:
     t = str(e["type"])
-    if t not in ("int", "float", "enum", "bool"):
+    if t not in ("int", "float", "enum", "bool", "color", "text", "file"):
         raise ValueError(f"不支持的参数类型: {t}")
     opts = None
     if t == "enum":
         opts = [(str(o[0]), str(o[1])) for o in e["options"]]
+    default = e["default"]
+    if t == "color":
+        # 颜色：3 个 0.0-1.0 浮点数的列表（渲染端线性 RGB 约定）
+        try:
+            c = [float(x) for x in default]
+        except (TypeError, ValueError):
+            raise ValueError(f"颜色 default 须为数字列表: {default!r}")
+        if len(c) != 3 or any(x < 0.0 or x > 1.0 for x in c):
+            raise ValueError(f"颜色 default 需要 3 个 0.0-1.0 浮点数: {default!r}")
+        default = c
+    elif t in ("text", "file"):
+        default = str(default)
     return ParamDef(key=str(e["key"]), label=str(e["label"]), type=t,
-                    default=e["default"], min=e.get("min"), max=e.get("max"),
+                    default=default, min=e.get("min"), max=e.get("max"),
                     step=e.get("step"), options=opts)
 
 

@@ -531,7 +531,9 @@ def draw_object_bar(ed):
 
 def _draw_gen_params(gd, values):
     """按 ParamDef schema 绘制参数控件（就地改 values），返回本轮是否有
-    改动。生成器改参弹窗与左下角实时调参浮窗共用。"""
+    改动。生成器左下角实时调参浮窗（新建与编辑既有组共用）调用。控件
+    全集：int/float=数字输入、bool=勾选框、enum=下拉、color=色板、
+    text=文本框、file=文本框+浏览按钮（系统文件窗，任意类型不过滤）。"""
     changed_any = False
     for p in gd.params:
         if p.type in ("int", "float"):
@@ -550,6 +552,25 @@ def _draw_gen_params(gd, values):
             if changed:
                 changed_any = True
                 values[p.key] = v
+        elif p.type == "color":
+            changed, c = imgui.color_edit3(p.label, *values[p.key])
+            if changed:
+                changed_any = True
+                values[p.key] = list(c)
+        elif p.type in ("text", "file"):
+            changed, s = imgui.input_text(p.label, str(values[p.key]), 256)
+            if changed:
+                changed_any = True
+                values[p.key] = s
+            if p.type == "file":
+                imgui.same_line()
+                if imgui.button("浏览…", u(56), u(24)):
+                    # 阻塞式系统文件窗（zenity/tk）；取消不改动，系统窗
+                    # 不可用时用户仍可手输路径
+                    path = system_open_dialog("选择文件")
+                    if path:
+                        values[p.key] = path
+                        changed_any = True
         else:                                  # enum
             cur = values[p.key]
             if imgui.begin_combo(p.label, str(cur)):
