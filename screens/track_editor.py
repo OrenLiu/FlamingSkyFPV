@@ -19,8 +19,9 @@ from editor.commands import UndoStack, project_state
 from editor.generators import (GeneratorError, list_generators,
                                run_generator)
 from editor.picking import (axis_drag_s, axis_screen_hit, cam_quat,
-                            checkpoint_segments, obb_corners, obb_segments,
-                            parse_obj_triangles, quantize, ray_obb,
+                            checkpoint_segments, circle_points, obb_corners,
+                            obb_segments, orient_axes, parse_obj_triangles,
+                            polyline_screen_hit, quantize, ray_obb,
                             ray_triangles, screen_angle, screen_rect_overlap,
                             screen_to_ray, takeoff_segments)
 from project_store import (CheckpointObj, GenGroup, ModelObj, Project,
@@ -69,6 +70,7 @@ class TrackEditorScreen(Screen):
         self.undo = UndoStack()
         self.selection = set()            # uid 集合（含 TAKEOFF_UID）
         self.gizmo = "move"               # move / rotate / scale
+        self.gizmo_space = "global"       # global=世界轴 / local=物体朝向轴
         self.cp_display = "index"         # index / arrow
         self.place = None                 # ("model", type) | ("checkpoint", type)
         self.saved_state = project_state(proj)   # 脏标记基准
@@ -831,11 +833,12 @@ class TrackEditorScreen(Screen):
         """手柄锚点=选中包围盒中心（渲染系）"""
         return glm.vec3(*self._selection_center())
 
-    def _gizmo_len(self, anchor) -> float:
-        """手柄轴世界长度：恒定屏幕像素（GIZMO_SCREEN_PX）换算"""
+    def _gizmo_len(self, anchor, k: float = 1.0) -> float:
+        """手柄轴世界长度：恒定屏幕像素（GIZMO_SCREEN_PX）换算；k 为局部
+        多选时的缩短系数（多套手柄防视觉过密）"""
         dist = glm.distance(self.cam_pos, anchor)
         return dist * math.tan(math.radians(soup3D.proj_fov / 2)) \
-            * (GIZMO_SCREEN_PX / self.view_rect()[3]) * 2.0
+            * (GIZMO_SCREEN_PX / self.view_rect()[3]) * 2.0 * k
 
     def _selected_transformables(self):
         """选中集合里的可变换物件（uid 从 1 起，不含起飞标记——后者单独走
@@ -843,10 +846,26 @@ class TrackEditorScreen(Screen):
         return [o for o in self.proj.models + self.proj.checkpoints
                 + self.proj.references if o.uid in self.selection]
 
-    def _gizmo_axis_ends(self, anchor, anchor_xy=None) -> "tuple | dict":
-        """手柄各轴端点的屏幕坐标（hover 高亮与 pick 命中共用）：
-        返回 (anchor_xy, {轴名: (ex, ey)})；锚点在机后/视锥外返回
-        (None, {})。"""
+    def _gizmo_frames(self):
+        """手柄框架列表 [(anchor, {轴名: 世界方向 vec3})]：global＝选中
+        中心一套世界轴；local＝每个可变换物件各一套自身朝向轴（多选各画
+        各的，对应「一拖各自朝向」语义）；无可变换物件（仅选中起飞标记）
+        时局部退回中心世界轴。"""
+        world = {k: glm.vec3(*v) for k, v in self.GIZMO_AXES.items()}
+        if self.gizmo_space != "local":
+            return [(self._gizmo_anchor(), world)]
+        frames = [(glm.vec3(*o.pos),
+                   orient_axes(float(o.yaw) if isinstance(o, ReferenceObj)
+                               else tuple(o.toward)))
+                  for o in self._selected_transformables()]
+        return frames if frames else [(self._gizmo_anchor(), world)]
+
+    def _gizmo_axis_ends(self, anchor, axes, anchor_xy=None,
+                         k: float = 1.0) -> "tuple | dict":
+        """手柄各轴端点的屏幕坐标（move/scale 的 hover 高亮与 pick 命中
+        共用）：axes 为 {轴名: 世界方向 vec3}（世界轴或物件朝向轴）；k 为
+        局部多选时的缩短系数（须与 _gizmo_draw 同值——所见即所点）；返回
+        (anchor_xy, {轴名: (ex, ey)})；锚点在机后/视锥外返回 (None, {})。"""
         if anchor_xy is None:
             anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
                                        tuple(self.cam_pos),
@@ -854,10 +873,10 @@ class TrackEditorScreen(Screen):
                                        soup3D.proj_fov, self.view_rect())
         if anchor_xy is None:
             return None, {}
-        L = self._gizmo_len(anchor)
+        L = self._gizmo_len(anchor, k)
         ends = {}
-        for name, axis in self.GIZMO_AXES.items():
-            tip = anchor + glm.vec3(*axis) * L
+        for name, axis in axes.items():
+            tip = anchor + axis * L
             xy = project_marker((tip.x, tip.y, tip.z), tuple(self.cam_pos),
                                 self.cam_quat_now(), soup3D.proj_fov,
                                 self.view_rect())
@@ -865,79 +884,132 @@ class TrackEditorScreen(Screen):
                 ends[name] = xy
         return anchor_xy, ends
 
-    def _gizmo_hover_axis(self) -> "str | None":
-        """鼠标悬停的手柄轴（与 pick 同一命中判定 u(10)）：选中非空、
-        非拖拽、鼠标不在 UI 上时才判定；用于绘制高亮。"""
+    def _gizmo_hit(self, pos, tol: float):
+        """手柄屏幕命中（hover 与 pick 共用同一判定＝所见即所点）：
+        move/scale＝「锚→端点」线段；rotate＝画出的投影圆折线（与
+        _gizmo_draw 同半径 0.8·L·k、同 circle_points 几何——旧实现判
+        「锚→轴端点」的不可见辐条，看得见的圆环点不中、圆心空白处反而
+        命中）。遍历所有手柄框架，命中返回 (框架序号, anchor, axes, 轴名)，
+        未命中 None。"""
+        frames = self._gizmo_frames()
+        k = 0.66 if len(frames) > 1 else 1.0
+        for fi, (anchor, axes) in enumerate(frames):
+            if self.gizmo == "rotate":
+                polys = {}
+                for name, axis in axes.items():
+                    pts = []
+                    for p in circle_points(anchor, axis,
+                                           self._gizmo_len(anchor, k) * 0.8):
+                        xy = project_marker((p.x, p.y, p.z),
+                                            tuple(self.cam_pos),
+                                            self.cam_quat_now(),
+                                            soup3D.proj_fov, self.view_rect())
+                        if xy is not None:
+                            pts.append(xy)
+                    if len(pts) >= 2:
+                        polys[name] = pts
+                hit = polyline_screen_hit(polys, pos[0], pos[1], tol)
+            else:
+                anchor_xy, ends = self._gizmo_axis_ends(anchor, axes, k=k)
+                if anchor_xy is None:
+                    continue
+                hit = axis_screen_hit(anchor_xy, ends, pos[0], pos[1], tol)
+            if hit is not None:
+                return fi, anchor, axes, hit
+        return None
+
+    def _gizmo_hover(self) -> "tuple | None":
+        """鼠标悬停的 (框架序号, 轴名)（与 pick 同一命中判定 u(10)）：选中
+        非空、非拖拽、鼠标不在 UI 上时才判定；用于绘制高亮。"""
         if not self.selection or self._drag is not None:
             return None
         if imgui.get_io().want_capture_mouse:
             return None
-        anchor = self._gizmo_anchor()
-        anchor_xy, ends = self._gizmo_axis_ends(anchor)
-        if anchor_xy is None:
-            return None
-        mx, my = pygame.mouse.get_pos()
-        return axis_screen_hit(anchor_xy, ends, mx, my, u(10))
+        info = self._gizmo_hit(pygame.mouse.get_pos(), u(10))
+        return None if info is None else (info[0], info[3])
 
     def _gizmo_pick(self, pos) -> "str | None":
-        """左键按下时的手柄命中（move/scale=三轴；rotate 圈近似为轴端点）。
+        """左键按下时的手柄命中（所见即所点：move/scale=三轴线段；
+        rotate=画出的投影圆折线）。
+        遍历所有手柄框架（global=中心世界轴一套；local=各物件自身朝向轴），
         命中返回轴名并存 _drag 起点快照，未命中 None。
         snap0 第 2 槽：模型/检查点存 toward 四元数、参考图存 yaw 度数
-        （ReferenceObj 无 toward 字段，简报原样必 AttributeError——实现修正）。"""
+        （ReferenceObj 无 toward 字段，简报原样必 AttributeError——实现修正）。
+        st 额外存坐标系语义：space=当时模式；axes=命中框架的轴（拖拽度量
+        基准）；apply_axes=各物件的施加轴（局部=各自 snap0 朝向的局部轴，
+        全局=世界轴；起飞标记无朝向恒世界轴）。"""
         if not self.selection:
             return None
-        anchor = self._gizmo_anchor()
-        anchor_xy, ends = self._gizmo_axis_ends(anchor)
-        if anchor_xy is None:
+        info = self._gizmo_hit(pos, u(10))
+        if info is None:
             return None
-        hit = axis_screen_hit(anchor_xy, ends, pos[0], pos[1], u(10))
-        if hit is None:
-            return None
-        # 记录拖拽起点快照（before）与轴（snap0 按 uid 存 pos/朝向/size 三元组；
-        # tk0 存起飞位姿起点——移动/旋转均从起点绝对重算，若加在当前值上，
-        # 多次 motion 事件会累加漂移，与物件的 snap0 绝对语义不一致）
+        _, anchor, axes, hit = info
+        # 记录拖拽起点快照（before）与轴（snap0 按 uid 存 pos/朝向/size
+        # 三元组；tk0 存起飞位姿起点——移动/旋转均从起点绝对重算，若加在
+        # 当前值上，多次 motion 事件会累加漂移，与 snap0 绝对语义不一致）。
+        # 局部模式的施加轴从 snap0 朝向起算：拖拽中 toward 在变，实时取
+        # 会让移动/旋转的参考系跟着转
         objs = self._selected_transformables()
+        snap0 = {o.uid: (tuple(o.pos),
+                         float(o.yaw) if isinstance(o, ReferenceObj)
+                         else tuple(o.toward), tuple(o.size))
+                 for o in objs}
+        if self.gizmo_space == "local":
+            apply_axes = {uid: {k: (v.x, v.y, v.z)
+                                for k, v in orient_axes(t[1]).items()}
+                          for uid, t in snap0.items()}
+        else:
+            apply_axes = {uid: dict(self.GIZMO_AXES) for uid in snap0}
+        apply_axes[TAKEOFF_UID] = dict(self.GIZMO_AXES)
         self._drag = ("gizmo", {"axis": hit,
+                                "space": self.gizmo_space,
+                                "axes": {k: (v.x, v.y, v.z)
+                                         for k, v in axes.items()},
+                                "apply_axes": apply_axes,
                                 "before": project_state(self.proj),
-                                "snap0": {o.uid: (tuple(o.pos),
-                                                  float(o.yaw)
-                                                  if isinstance(o, ReferenceObj)
-                                                  else tuple(o.toward),
-                                                  tuple(o.size))
-                                          for o in objs},
+                                "snap0": snap0,
                                 "tk0": tuple(self.proj.takeoff),
                                 "anchor": (anchor.x, anchor.y, anchor.z),
-                                "s0": self._axis_s(anchor, hit, pos),
-                                "m0": tuple(pos),       # 缩放比例的屏幕基准
+                                "s0": self._axis_s((anchor.x, anchor.y,
+                                                    anchor.z),
+                                                   axes[hit], pos),
+                                "m0": tuple(pos),   # 缩放比例的屏幕基准
                                 "a0": None})
         return hit
 
-    def _axis_s(self, anchor, axis_name, pos):
+    def _axis_s(self, anchor, axis, pos):
         """鼠标射线在手柄轴上最近点的**轴向参数 s**（位移度量）。
+        axis 为该轴的世界方向 vec3（世界轴或物件朝向轴）。
         不可用射线深度 t：轴指向相机时符号反转（拖反）、轴⊥视线时几乎
         不动（拖不动）——见 editor/picking.axis_drag_s 推导。"""
         origin, d = self._ray(*pos)
-        return axis_drag_s(anchor, self.GIZMO_AXES[axis_name], origin, d)
+        return axis_drag_s(anchor, axis, origin, d)
 
     def _gizmo_motion(self, pos):
-        """拖拽中：按模式应用变换（实时；松手才入撤销栈）"""
+        """拖拽中：按模式/坐标系应用变换（实时；松手才入撤销栈）。
+        度量基准=命中框架的轴 st["axes"]；各物件的施加轴=st["apply_axes"]
+        （局部模式各物件不同，全局/起飞标记恒世界轴）。"""
         st = self._drag[1]
-        axis = glm.vec3(*self.GIZMO_AXES[st["axis"]])
+        axis_name = st["axis"]
+        axis = glm.vec3(*st["axes"][axis_name])
         anchor = glm.vec3(*st["anchor"])
         ctrl = pygame.key.get_pressed()[pygame.K_LCTRL]
         objs = self._selected_transformables()
+        local = st["space"] == "local"
         if self.gizmo == "move":
-            s = self._axis_s(st["anchor"], st["axis"], pos)
+            s = self._axis_s(st["anchor"], axis, pos)
             delta = s - st["s0"]
             if ctrl:
                 delta = quantize(delta, CTRL_MOVE_STEP)
             for o in objs:
                 if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
                     continue
+                a = glm.vec3(*st["apply_axes"][o.uid][axis_name])
                 p0 = glm.vec3(*st["snap0"][o.uid][0])
-                o.pos = tuple(p0 + axis * delta)
+                o.pos = tuple(p0 + a * delta)
                 self.apply_transform(o)
-            self._move_takeoff(st, axis * delta)
+            self._move_takeoff(st, glm.vec3(
+                *st["apply_axes"][TAKEOFF_UID][axis_name]) * delta)
         elif self.gizmo == "rotate":
             anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
                                        tuple(self.cam_pos),
@@ -961,23 +1033,33 @@ class TrackEditorScreen(Screen):
             deg *= sign
             if ctrl:
                 deg = quantize(deg, 15.0)
-            qd = glm.angleAxis(glm.radians(deg), glm.normalize(axis))
             for o in objs:
                 if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
                     continue
                 q0 = st["snap0"][o.uid][1]
                 if isinstance(q0, float):
                     # 参考图无 toward：仅 Y 轴旋转改 yaw（x/z 对贴地图无意义）
-                    if st["axis"] == "y":
+                    if axis_name == "y":
                         o.yaw = q0 + deg
                     continue
-                o.toward = _qmul_tuple(qd, q0)
-                o.pos = tuple(anchor + qd * (glm.vec3(*st["snap0"][o.uid][0])
-                                             - anchor))
+                if local:
+                    # 局部：各自绕自身局部轴原地自旋（位置不动；单选时锚点
+                    # =自身 pos，与全局行为退化一致）
+                    ao = glm.normalize(glm.vec3(
+                        *st["apply_axes"][o.uid][axis_name]))
+                    o.toward = _qmul_tuple(
+                        glm.angleAxis(glm.radians(deg), ao), q0)
+                else:
+                    qd = glm.angleAxis(glm.radians(deg),
+                                       glm.normalize(axis))
+                    o.toward = _qmul_tuple(qd, q0)
+                    o.pos = tuple(anchor + qd
+                                  * (glm.vec3(*st["snap0"][o.uid][0])
+                                     - anchor))
                 self.apply_transform(o)
             # 起飞标记旋转只取 yaw 分量（x/z 轴旋转对 yaw 无意义，忽略）；
             # 从 tk0 绝对重算（简报原样加在当前值上，多次 motion 会累加漂移）
-            if TAKEOFF_UID in self.selection and st["axis"] == "y":
+            if TAKEOFF_UID in self.selection and axis_name == "y":
                 self.proj.takeoff = (*st["tk0"][:3], st["tk0"][3] + deg)
         elif self.gizmo == "scale":
             # 缩放比例用屏幕距离比（鼠标到锚点投影的距离 / 起拖时距离）：
@@ -994,16 +1076,36 @@ class TrackEditorScreen(Screen):
             if d0 < 2.0:
                 return                      # 起拖点贴锚点：比例无意义
             f = d1 / d0
+            if not local:
+                # 全局：统一比例缩放全部 size 分量（模型 3/检查点·参考图 2）
+                # + 位置相对锚点（选中集合中心）缩放——多选整组如刚体缩放
+                for o in objs:
+                    if o.uid == TAKEOFF_UID:    # 防御：objs 不含起飞标记
+                        continue
+                    s0 = st["snap0"][o.uid][2]
+                    if ctrl:
+                        o.size = tuple(max(0.05, quantize(v * f, 0.1))
+                                       for v in s0)
+                    else:
+                        o.size = tuple(max(0.05, v * f) for v in s0)
+                    p0 = glm.vec3(*st["snap0"][o.uid][0])
+                    o.pos = tuple(anchor + (p0 - anchor) * f)
+                    self.apply_transform(o)
+                if TAKEOFF_UID in self.selection:   # 起飞位姿：仅位置缩放
+                    tp = anchor + (glm.vec3(*st["tk0"][:3]) - anchor) * f
+                    self.proj.takeoff = (tp.x, tp.y, tp.z, st["tk0"][3])
+                return
+            # 局部：沿单根局部轴只改对应 size 分量（位置不动）
             for o in objs:
                 if o.uid == TAKEOFF_UID:    # 防御：objs 实际不含起飞标记
                     continue
                 s0 = st["snap0"][o.uid][2]
                 if isinstance(o, ReferenceObj):
                     # 参考图 size=(面内 x, z)：x/z 轴各缩对应分量，y 轴无意义
-                    idx = {"x": 0, "z": 1}.get(st["axis"])
+                    idx = {"x": 0, "z": 1}.get(axis_name)
                 else:
                     # 模型 3 分量逐轴；检查点 2 分量（局部 x/y），z 轴越界跳过
-                    idx = {"x": 0, "y": 1, "z": 2}.get(st["axis"])
+                    idx = {"x": 0, "y": 1, "z": 2}.get(axis_name)
                 if idx is None or idx >= len(s0):
                     continue
                 # 只动被缩分量（Ctrl 量化也只作用于它，未触碰的轴不变）
@@ -1031,44 +1133,39 @@ class TrackEditorScreen(Screen):
 
     def _gizmo_draw(self, view, proj):
         """手柄线段（渲染系 → LinePainter）。move/scale=三轴；rotate=三圈
-        （每圈 32 段折线近似）。悬停轴高亮（提亮+加粗）；depth=False 关深度
-        测试——手柄任何情况下不被场景/障碍物遮挡。"""
+        （每圈 32 段折线近似）。局部多选＝每物件一套、长度缩至 2/3 防过密。
+        悬停轴高亮（提亮+加粗）；depth=False 关深度测试——手柄任何情况下
+        不被场景/障碍物遮挡。"""
         if not self.selection:
             return
-        anchor = self._gizmo_anchor()
-        L = self._gizmo_len(anchor)
-        hover = self._gizmo_hover_axis()
+        frames = self._gizmo_frames()
+        k = 0.66 if len(frames) > 1 else 1.0
+        hover = self._gizmo_hover()
 
         def hl(col):                       # 高亮色：向白提亮
             return (min(1.0, c * 0.45 + 0.62) for c in col[:3])
 
         normal, hot = [], []
-        if self.gizmo in ("move", "scale"):
+        for fi, (anchor, axes) in enumerate(frames):
+            L = self._gizmo_len(anchor, k)
             for name, col in self.AXIS_COL.items():
-                tip = anchor + glm.vec3(*self.GIZMO_AXES[name]) * L
-                seg = (anchor.x, anchor.y, anchor.z, *col,
-                       tip.x, tip.y, tip.z, *col)
-                if name == hover:
-                    seg = (anchor.x, anchor.y, anchor.z, *hl(col), 1.0,
-                           tip.x, tip.y, tip.z, *hl(col), 1.0)
-                    hot += seg
-                else:
-                    normal += seg
-        else:                              # rotate：三轴正交圆
-            for name, col in self.AXIS_COL.items():
-                axis = glm.vec3(*self.GIZMO_AXES[name])
-                u_ = glm.vec3(0, 1, 0) if name != "y" else glm.vec3(1, 0, 0)
-                v_ = glm.cross(axis, u_)
-                c = (*hl(col), 1.0) if name == hover else col
-                prev = None
-                for i in range(33):
-                    a = i / 32 * 2 * math.pi
-                    p = anchor + (u_ * math.cos(a) + v_ * math.sin(a)) \
-                        * L * 0.8
-                    if prev is not None:
-                        seg = (*prev, *c, p.x, p.y, p.z, *c)
-                        (hot if name == hover else normal).__iadd__(seg)
-                    prev = (p.x, p.y, p.z)
+                axis = axes[name]
+                if self.gizmo in ("move", "scale"):
+                    tip = anchor + axis * L
+                    if hover == (fi, name):
+                        hot += (anchor.x, anchor.y, anchor.z, *hl(col), 1.0,
+                                tip.x, tip.y, tip.z, *hl(col), 1.0)
+                    else:
+                        normal += (anchor.x, anchor.y, anchor.z, *col,
+                                   tip.x, tip.y, tip.z, *col)
+                else:                      # rotate：轴正交圆
+                    # 几何取自 picking.circle_points（与 _gizmo_hit 命中
+                    # 同源——所见即所点；基向量推导见该函数）
+                    c = (*hl(col), 1.0) if hover == (fi, name) else col
+                    tgt = hot if hover == (fi, name) else normal
+                    pts = circle_points(anchor, axis, L * 0.8)
+                    for a_, b_ in zip(pts, pts[1:]):
+                        tgt += (a_.x, a_.y, a_.z, *c, b_.x, b_.y, b_.z, *c)
         if self._lines is not None:
             if normal:
                 self._lines.draw(normal, view, proj, width=u(2), depth=False)

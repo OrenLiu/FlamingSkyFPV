@@ -179,15 +179,67 @@ def axis_screen_hit(anchor_xy, axes_endpoints, px, py, tol_px: float):
     ax, ay = anchor_xy
     best, best_d = None, tol_px
     for name, (bx, by) in axes_endpoints.items():
-        dx, dy = bx - ax, by - ay
-        L2 = dx * dx + dy * dy
-        t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((px - ax) * dx
-                                                    + (py - ay) * dy) / L2))
-        cx, cy = ax + t * dx, ay + t * dy
-        d = math.hypot(px - cx, py - cy)
+        d = _seg_point_dist(px, py, ax, ay, bx, by)
         if d < best_d:
             best, best_d = name, d
     return best
+
+
+def _seg_point_dist(px, py, ax, ay, bx, by) -> float:
+    """点到线段 (ax,ay)-(bx,by) 的最近距离（参数钳到 [0,1]）"""
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 < 1e-9 else max(0.0, min(1.0, ((px - ax) * dx
+                                                 + (py - ay) * dy) / L2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def circle_basis(axis) -> tuple:
+    """任意朝向轴的正交基 (u, v)（轴正交圆所在平面）：取与轴夹角足够的
+    参考向量，减去轴向分量后单位化（世界轴时与旧绘制逐位一致）。旋转
+    手柄的画圈与屏幕命中共用，保证「所见即所点」。"""
+    an = glm.normalize(axis if isinstance(axis, glm.vec3)
+                       else glm.vec3(*axis))
+    u_raw = glm.vec3(0, 1, 0) if abs(an.y) < 0.9 else glm.vec3(1, 0, 0)
+    u_ = glm.normalize(u_raw - an * glm.dot(an, u_raw))
+    return u_, glm.cross(an, u_)
+
+
+def circle_points(anchor, axis, radius, segs=32) -> list:
+    """轴正交圆的折线点列（闭合，segs+1 个 glm.vec3）：旋转手柄的绘制
+    与屏幕命中必须取自同一几何，否则会出现「圆环点不中、辐条反而
+    命中」的错位。"""
+    u_, v_ = circle_basis(axis)
+    a = glm.vec3(*anchor)
+    return [a + (u_ * math.cos(i / segs * 2 * math.pi)
+                 + v_ * math.sin(i / segs * 2 * math.pi)) * radius
+            for i in range(segs + 1)]
+
+
+def polyline_screen_hit(polylines, px, py, tol_px: float):
+    """折线屏幕命中：点到各轴折线（{轴名: [(x,y)...]}）的最短线段距离
+    < tol_px 的最近轴（与 axis_screen_hit 同语义，多段推广——旋转手柄
+    的投影圆折线命中用）。"""
+    best, best_d = None, tol_px
+    for name, pts in polylines.items():
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            d = _seg_point_dist(px, py, x1, y1, x2, y2)
+            if d < best_d:
+                best, best_d = name, d
+    return best
+
+
+def orient_axes(orient, base=None) -> dict:
+    """朝向槽 → 局部三轴的世界方向 {名: vec3}（局部手柄用）。orient 为
+    toward (w,x,y,z) 四元数元组（模型/检查点）或参考图 yaw 度数（float，
+    绕世界 Y）；与 _obj_obb 的朝向语义一致：q 把局部偏映射到世界。"""
+    axes = base or {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0),
+                    "z": (0.0, 0.0, 1.0)}
+    if isinstance(orient, float):
+        q = glm.angleAxis(glm.radians(orient), glm.vec3(0, 1, 0))
+    else:
+        q = glm.quat(*orient)
+    return {k: q * glm.vec3(*v) for k, v in axes.items()}
 
 
 def checkpoint_segments(c, cp_def, col) -> list:

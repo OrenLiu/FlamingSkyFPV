@@ -79,6 +79,15 @@ def draw_ref_bar(ed):
     if imgui.button(f"手柄:{GZ_LABELS[GZ_MODES[cur % 3]]}"):
         ed.gizmo = GZ_MODES[(cur + 1) % 3]
     imgui.same_line()
+    # 坐标系循环切换：全局=世界轴（缩放统一比例+以选中中心为基准点）；
+    # 局部=物体朝向轴（多选各物件各自朝向，一拖向四面八方）
+    GZ_SPACES = ("global", "local")
+    GZ_SPACE_LABELS = {"global": "全局", "local": "局部"}
+    sp = getattr(ed, "gizmo_space", "global")
+    cur = GZ_SPACES.index(sp) if sp in GZ_SPACES else 0
+    if imgui.button(f"坐标:{GZ_SPACE_LABELS[GZ_SPACES[cur % 2]]}"):
+        ed.gizmo_space = GZ_SPACES[(cur + 1) % 2]
+    imgui.same_line()
     if imgui.button("添加参考图…", u(112), u(28)):
         ed.open_file_dialog("reference")
     # 作用域=选中的参考图，未选参考图时作用于全部；无参考图时控件无效果。
@@ -343,22 +352,25 @@ def draw_object_bar(ed):
                                    getattr(ed, "_menu_h", u(24)) + u(38))
     imgui.set_next_window_size(u(260), io.display_size.y - u(52))
     imgui.begin("物件栏", flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
-    if ed.place is not None:
-        imgui.text("放置模式中：点击场景放置\nShift=连续 / 右键或 Esc 退出")
-        imgui.separator()
-    # 旗标必须关键字传：collapsing_header 位置第 2 形参是 visible，简报按
-    # 位传 TREE_NODE_DEFAULT_OPEN 会被当成 visible（返回二元组恒真，折叠失效）
-    if imgui.collapsing_header("生成器", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+    # 两个 pyimgui 2.0 陷阱（实测返回形态）：
+    # 1) 旗标必须关键字传——collapsing_header 位置第 2 形参是 visible，
+    #    按位传 TREE_NODE_DEFAULT_OPEN 会被当成 visible；
+    # 2) 返回值恒为 (expanded, visible) 二元组（flags-only 时 (e, None)），
+    #    裸 if 对 (False, None) 恒真——必须取 [0] 判展开，否则折叠失效
+    if imgui.collapsing_header("生成器",
+                               flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for g in ed.asset_gens:
             if imgui.selectable(f"{g.name} ({g.id})",
                                 ed.place == ("gen", g.id))[0]:
                 ed.dialog = ("gen_params_new", {"gen_id": g.id})
-    if imgui.collapsing_header("基础模型", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+    if imgui.collapsing_header("基础模型",
+                               flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for bd in sorted(ed.barrier_defs.values(), key=lambda b: b.name):
             if imgui.selectable(f"{bd.name} ({bd.id})",
                                 ed.place == ("model", bd.id))[0]:
                 ed.place = ("model", bd.id)
-    if imgui.collapsing_header("检查点", flags=imgui.TREE_NODE_DEFAULT_OPEN):
+    if imgui.collapsing_header("检查点",
+                               flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for cd in sorted(ed.cp_defs.values(), key=lambda c: c.name):
             if imgui.selectable(f"{cd.name} ({cd.id})",
                                 ed.place == ("checkpoint", cd.id))[0]:
