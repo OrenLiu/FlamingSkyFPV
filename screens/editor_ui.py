@@ -481,7 +481,9 @@ def draw_gen_op_panel(ed):
     gd = op["gen"]
     # 高度按参数数量自适应（上限半屏，超出出滚动条）
     h = min(u(110 + 36 * len(gd.params)), io.display_size.y * 0.5)
-    imgui.set_next_window_position(u(8), io.display_size.y - h - u(8))
+    # 横向让开左列面板（检查点/选中物体，宽 u(300) 落 x=0）：浮窗贴其
+    # 右侧、仍沉到屏幕底部——只覆盖 3D 视图，不叠任何已有窗口（用户裁定）
+    imgui.set_next_window_position(u(308), io.display_size.y - h - u(8))
     imgui.set_next_window_size(u(284), h)
     imgui.begin("生成器调参##genop",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE
