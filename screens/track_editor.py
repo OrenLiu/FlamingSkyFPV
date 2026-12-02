@@ -16,8 +16,8 @@ import soup3D
 from ui_scale import u
 
 from editor.commands import UndoStack, project_state
-from editor.generators import (GeneratorError, list_generators,
-                               run_generator)
+from editor.generators import (GeneratorError, default_params,
+                               list_generators, run_generator)
 from editor.picking import (axis_drag_s, axis_screen_hit, cam_quat,
                             checkpoint_segments, circle_points, obb_corners,
                             obb_segments, orient_axes, parse_obj_triangles,
@@ -72,7 +72,7 @@ class TrackEditorScreen(Screen):
         self.gizmo = "move"               # move / rotate / scale
         self.gizmo_space = "global"       # global=世界轴 / local=物体朝向轴
         self.cp_display = "index"         # index / arrow
-        self.place = None                 # ("model", type) | ("checkpoint", type)
+        self.place = None                 # ("model", type) | ("checkpoint", type) | ("gen", id)
         self.saved_state = project_state(proj)   # 脏标记基准
         self._uid_seq = itertools.count(1)
         for o in self.proj.models + self.proj.checkpoints + self.proj.references:
@@ -98,6 +98,7 @@ class TrackEditorScreen(Screen):
         self.dialog = None                # ("kind", payload) 弹窗状态
         self.filedlg = None               # FileDialog 常驻实例
         self.gen_form = None              # 生成器弹窗表单值 (title, values)
+        self.gen_op = None                # 生成器实时调参会话（Blender 式浮窗）
         self._dialog_prev = None          # 上一帧 dialog（弹窗会话切换基准）
         self.box_drag_rect = None         # 框选矩形（UI 画）
         self.panel_before = {}            # 数值编辑会话快照 {key: before}
@@ -461,6 +462,7 @@ class TrackEditorScreen(Screen):
         """打开**系统原生**文件选择窗（tkinter；用户裁定替代自绘选择器）。
         阻塞式模态——选定后同帧分派；取消无操作；tkinter 不可用（缺
         python3-tk 等）时回退自绘 imgui FileDialog。"""
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         payload = dict(payload or {}, purpose=purpose)
         path = None
         system_ok = True
@@ -499,6 +501,7 @@ class TrackEditorScreen(Screen):
         """添加参考图（Task 15）：拷入工程目录、按图像纵横比定世界尺寸
         （宽 10m）、放在相机视线落点（无交点则原点上方 0.1m）。撤销单元。"""
         name = import_asset(path, self.proj.pid, "ref")
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         try:
             import imageio.v2 as imageio
             w, h = imageio.imread(path).shape[:2][::-1]   # (高,宽)→(宽,高)
@@ -543,12 +546,14 @@ class TrackEditorScreen(Screen):
         self.undo.commit(self.proj, "删除物件", _rm)
 
     def delete_selected(self):
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         for uid in list(self.selection):
             self.remove_uid(uid)
 
     def run_generator_group(self, gid, gen_id, params):
         """执行生成器：gid=None 新建组（分配新 gid）；否则替换该组全部成员。
         返回错误字符串（成功 None）。整组替换=一个撤销单元（spec §3.2）。"""
+        self.close_gen_op()              # 新操作：先收口实时调参会话
         gd = next((g for g in self.asset_gens if g.id == gen_id), None)
         if gd is None:
             return f"生成器不存在: {gen_id}"
@@ -582,8 +587,79 @@ class TrackEditorScreen(Screen):
         self.selection = {o.uid for o in new_models + new_cps}
         return None
 
+    # ---- 生成器实时调参（Blender 式操作面板）----
+    def start_gen_op(self, gen_id, anchor):
+        """视口点击落点后启动生成器调参会话：默认参数先出一版（产物 pos
+        质心 XZ 对齐落点），左下角浮窗（editor_ui.draw_gen_op_panel）随调
+        随重生成；返回错误字符串（成功 None）。会话期间的改动不入撤销栈，
+        结束时（close_gen_op）并成一个撤销单元。"""
+        gd = next((g for g in self.asset_gens if g.id == gen_id), None)
+        if gd is None:
+            return f"生成器不存在: {gen_id}"
+        self.gen_op = {"gen": gd, "gid": None, "anchor": tuple(anchor),
+                       "values": default_params(gd),
+                       "before": project_state(self.proj), "err": None}
+        err = self.regen_gen_op()
+        if err is not None:
+            self.gen_op = None           # 首次生成就失败：不留会话
+        return err
+
+    def regen_gen_op(self):
+        """调参会话重生成：整组替换旧成员（不动撤销栈——整段会话归
+        close_gen_op 收口）。失败保留上一版产物并记 op["err"]（浮窗内
+        提示），返回错误字符串（成功 None）。"""
+        op = self.gen_op
+        if op is None:
+            return None
+        try:
+            out = run_generator(op["gen"], op["values"])
+        except GeneratorError as e:
+            op["err"] = str(e)
+            return str(e)
+        models, cps = out["models"], out["checkpoint"]
+        if not models and not cps:
+            op["err"] = "生成器未产出任何物件"
+            return op["err"]
+        op["err"] = None
+        objs = models + cps
+        # 落点对齐：产物 pos 质心（仅 XZ）平移到点击点——Y 是脚本给出的
+        # 高度（门高等），若连 Y 一并按质心拉平会把结构埋进地里
+        dx = op["anchor"][0] - sum(o.pos[0] for o in objs) / len(objs)
+        dz = op["anchor"][2] - sum(o.pos[2] for o in objs) / len(objs)
+        gid = op["gid"] or f"g{next(self._uid_seq)}"
+        op["gid"] = gid
+        for o in objs:
+            o.uid = next(self._uid_seq)
+            o.gid = gid
+            o.pos = (o.pos[0] + dx, o.pos[1], o.pos[2] + dz)
+        # 整组替换 + 登记/更新参数组（中途保存也一致）
+        self.proj.models = [m for m in self.proj.models if m.gid != gid] \
+            + models
+        self.proj.checkpoints = [c for c in self.proj.checkpoints
+                                 if c.gid != gid] + cps
+        grp = next((g for g in self.proj.generators if g.gid == gid), None)
+        if grp is not None:
+            grp.id = op["gen"].id
+            grp.params = dict(op["values"])
+        else:
+            self.proj.generators.append(GenGroup(gid=gid, id=op["gen"].id,
+                                                 params=dict(op["values"])))
+        self.rebuild_render_models()
+        self.selection = {o.uid for o in objs}
+        return None
+
+    def close_gen_op(self):
+        """结束调参会话：整段（含所有重生成）入一个撤销单元。任何新的
+        编辑操作前调用（幂等——未开会话时无操作）。"""
+        op = self.gen_op
+        if op is None:
+            return
+        self.gen_op = None
+        self.undo.push("生成器生成", op["before"], project_state(self.proj))
+
     def reorder_checkpoint(self, i, j):
         """检查点调序（撤销单元）；调序后 checkpoint 顺序=穿越顺序"""
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         cps = self.proj.checkpoints
 
         def _swap():
@@ -592,6 +668,7 @@ class TrackEditorScreen(Screen):
 
     # ---- 剪贴板 ----
     def copy_selected(self):
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         objs = [o for o in self.proj.models + self.proj.checkpoints
                 if o.uid in self.selection]
         if not objs:
@@ -604,6 +681,7 @@ class TrackEditorScreen(Screen):
         原位 +X 偏移 1m/份。拷贝件剥离 gid（独立物件，spec §4.4）"""
         if not self._clipboard:
             return
+        self.close_gen_op()              # 新操作：先收口生成器调参会话
         objs, anchor = self._clipboard
         self._paste_count += 1
         base = glm.vec3(*ground) if ground else (
@@ -754,13 +832,23 @@ class TrackEditorScreen(Screen):
         elif event.type == pygame.KEYDOWN:
             if io.want_capture_keyboard:
                 return
+            self.close_gen_op()          # 任何快捷键=新操作
             self._on_key(event)
 
     def _on_left_down(self, pos):
+        self.close_gen_op()              # 视口点击=新操作：先收口调参会话
         if self.place is not None:
             g = self.ground_hit(*pos)
             if g is not None:
                 kind, type_id = self.place
+                if kind == "gen":
+                    # 生成器：落点=生成位置，转入左下角实时调参（无连续
+                    # 放置——再次点击会作为新操作重开会话）
+                    err = self.start_gen_op(type_id, g)
+                    if err is not None:
+                        self.dialog = ("error", {"msg": err})
+                    self.place = None
+                    return
                 obj = self.add_object(kind, type_id, g)
                 self.select_only(obj.uid)
                 shift = pygame.key.get_pressed()[pygame.K_LSHIFT]

@@ -24,7 +24,8 @@ def draw_ui(ed):
     draw_cp_markers(ed)          # 序号/箭头屏幕标注（背景层）
     if ed.box_drag_rect:         # 框选矩形（背景层，Task 11 记录）
         _draw_box_rect(ed)
-    draw_gen_dialog(ed)          # 生成器参数表单弹窗（Task 14）
+    draw_gen_dialog(ed)          # 生成器改参弹窗（Task 14；新建流程已改走 gen_op）
+    draw_gen_op_panel(ed)        # 生成器实时调参浮窗（左下角，Blender 式）
     draw_file_dialog(ed)         # 文件选择器（参考图/贴图选图，Task 15）
     draw_popups(ed)              # 保存/导出/退出/错误弹窗（Task 16）
 
@@ -39,13 +40,16 @@ def draw_menu_bar(ed):
                                hasattr(ed, "save"))[0]:
                 ed.save()
             if imgui.menu_item("另存为…")[0]:
+                ed.close_gen_op()      # 新操作：先收口实时调参会话
                 ed.dialog = ("save_as", {"pid": ed.proj.pid,
                                          "name": ed.proj.name})
             if imgui.menu_item("导出为赛道…")[0]:
+                ed.close_gen_op()
                 ed.dialog = ("export", {"tid": ed.proj.pid})
             imgui.separator()
             if imgui.menu_item("退出", None, False,
                                hasattr(ed, "request_quit"))[0]:
+                ed.close_gen_op()
                 ed.request_quit()
             imgui.end_menu()
         # 栏内读窗口高（菜单栏真实高度，含缩放）——面板据此下移
@@ -342,6 +346,7 @@ def _draw_generator_card(ed, o):
     imgui.text(f"生成器：{gd.name if gd else g.id}")
     imgui.text(f"组 {g.gid}")
     if imgui.button("编辑参数并重新生成…", u(180), u(28)):
+        ed.close_gen_op()        # 新操作：先收口实时调参会话
         ed.dialog = ("gen_params", {"gid": g.gid})
 
 
@@ -362,7 +367,10 @@ def draw_object_bar(ed):
         for g in ed.asset_gens:
             if imgui.selectable(f"{g.name} ({g.id})",
                                 ed.place == ("gen", g.id))[0]:
-                ed.dialog = ("gen_params_new", {"gen_id": g.id})
+                # Blender 式使用流程（用户裁定）：点生成器→进放置模式→
+                # 视口点落点→左下角浮窗实时调参（先收口进行中的会话）
+                ed.close_gen_op()
+                ed.place = ("gen", g.id)
     if imgui.collapsing_header("基础模型",
                                flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for bd in sorted(ed.barrier_defs.values(), key=lambda b: b.name):
@@ -385,72 +393,73 @@ def draw_object_bar(ed):
     imgui.end()
 
 
+def _draw_gen_params(gd, values):
+    """按 ParamDef schema 绘制参数控件（就地改 values），返回本轮是否有
+    改动。生成器改参弹窗与左下角实时调参浮窗共用。"""
+    changed_any = False
+    for p in gd.params:
+        if p.type in ("int", "float"):
+            step = p.step or (1 if p.type == "int" else 0.1)
+            changed, v = imgui.input_float(p.label, values[p.key], step=step)
+            if changed:
+                changed_any = True
+                v = round(v) if p.type == "int" else v
+                if p.min is not None:
+                    v = max(p.min, v)
+                if p.max is not None:
+                    v = min(p.max, v)
+                values[p.key] = v
+        elif p.type == "bool":
+            changed, v = imgui.checkbox(p.label, values[p.key])
+            if changed:
+                changed_any = True
+                values[p.key] = v
+        else:                                  # enum
+            cur = values[p.key]
+            if imgui.begin_combo(p.label, str(cur)):
+                for val, label in p.options:
+                    if imgui.selectable(label, val == cur)[0]:
+                        values[p.key] = val
+                        changed_any = True
+                imgui.end_combo()
+    return changed_any
+
+
 def draw_gen_dialog(ed):
-    """生成器参数弹窗：gen_params_new（新建组）/ gen_params（改参重生成）。
-    表单由 ParamDef schema 自动生成（spec §3.2）。"""
+    """生成器改参弹窗（gen_params：改既有组参数并重生成，spec §3.2）。
+    新建组的流程已改为 Blender 式实时调参（物件栏点选→视口落点→左下角
+    浮窗，见 draw_gen_op_panel）。"""
     if not isinstance(ed.dialog, tuple):
         return
     kind, payload = ed.dialog
-    if kind == "gen_params_new":
-        gd = next((g for g in ed.asset_gens if g.id == payload["gen_id"]), None)
-        if gd is None:
-            ed.dialog = None
-            return
-        grp = None                          # 新建：默认参数
-        title = f"生成器：{gd.name}"
-    elif kind == "gen_params":
-        grp = next((g for g in ed.proj.generators
-                    if g.gid == payload["gid"]), None)
-        gd = next((g for g in ed.asset_gens if grp and g.id == grp.id), None)
-        if grp is None or gd is None:
-            ed.dialog = None
-            return
-        title = f"重新生成：{gd.name}（组 {grp.gid}）"
-    else:
+    if kind != "gen_params":
         return
+    grp = next((g for g in ed.proj.generators
+                if g.gid == payload["gid"]), None)
+    gd = next((g for g in ed.asset_gens if grp and g.id == grp.id), None)
+    if grp is None or gd is None:
+        ed.dialog = None
+        return
+    title = f"重新生成：{gd.name}（组 {grp.gid}）"
     imgui.open_popup(title)
     if imgui.begin_popup_modal(title, flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
         # 表单值跨帧保存（实现修正）：imgui 即时模式每帧重绘，若每帧从
-        # 组参数/默认值重建 values，用户当帧输入下一帧即被重置（简报
-        # 原样不可用）。挂在 ed.gen_form=(title, values)，弹窗会话（title
-        # 不同=另开一窗）切换时初始化一次；取消/生成时置 None——同窗
-        # 再开回到组参数/默认值。初值以默认参数垫底再覆盖组参数：存档
-        # 早于 config.json 改版时缺 key 不至 KeyError（多余旧键原样保留）
+        # 组参数/默认值重建 values，用户当帧输入下一帧即被重置。挂在
+        # ed.gen_form=(title, values)，弹窗会话（title 不同=另开一窗）
+        # 切换时初始化一次；取消/生成时置 None——同窗再开回到组参数。
+        # 初值以默认参数垫底再覆盖组参数：存档早于 config.json 改版时
+        # 缺 key 不至 KeyError（多余旧键原样保留）
         sess = getattr(ed, "gen_form", None)
         if sess is None or sess[0] != title:
             base = default_params(gd)
-            if grp:
-                base.update(grp.params)
+            base.update(grp.params)
             sess = (title, base)
             ed.gen_form = sess
         values = sess[1]
-        for p in gd.params:
-            if p.type in ("int", "float"):
-                step = p.step or (1 if p.type == "int" else 0.1)
-                changed, v = imgui.input_float(p.label, values[p.key],
-                                               step=step)
-                if changed:
-                    v = round(v) if p.type == "int" else v
-                    if p.min is not None:
-                        v = max(p.min, v)
-                    if p.max is not None:
-                        v = min(p.max, v)
-                    values[p.key] = v
-            elif p.type == "bool":
-                changed, v = imgui.checkbox(p.label, values[p.key])
-                if changed:
-                    values[p.key] = v
-            else:                            # enum
-                cur = values[p.key]
-                if imgui.begin_combo(p.label, str(cur)):
-                    for val, label in p.options:
-                        if imgui.selectable(label, val == cur)[0]:
-                            values[p.key] = val
-                    imgui.end_combo()
+        _draw_gen_params(gd, values)
         if imgui.button("生成", u(100), u(30)):
             imgui.close_current_popup()      # 显式关 modal，防 imgui 栈残留
-            gid = payload.get("gid")
-            err = ed.run_generator_group(gid, gd.id, values)
+            err = ed.run_generator_group(payload["gid"], gd.id, values)
             ed.dialog = ("error", {"msg": err}) if err else None
             ed.gen_form = None
         imgui.same_line()
@@ -459,6 +468,36 @@ def draw_gen_dialog(ed):
             ed.dialog = None
             ed.gen_form = None
         imgui.end_popup()
+
+
+def draw_gen_op_panel(ed):
+    """左下角生成器实时调参浮窗（Blender 式，用户裁定）：物件栏点生成器
+    →视口点落点后出现；参数改动即时重生成（regen_gen_op，实时可览），
+    「完成」按钮或任何新的编辑操作（各入口 close_gen_op）自动关闭。"""
+    op = getattr(ed, "gen_op", None)
+    if op is None:
+        return
+    io = imgui.get_io()
+    gd = op["gen"]
+    # 高度按参数数量自适应（上限半屏，超出出滚动条）
+    h = min(u(110 + 36 * len(gd.params)), io.display_size.y * 0.5)
+    imgui.set_next_window_position(u(8), io.display_size.y - h - u(8))
+    imgui.set_next_window_size(u(284), h)
+    imgui.begin("生成器调参##genop",
+                flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE
+                | imgui.WINDOW_NO_COLLAPSE)
+    ax, _, az = op["anchor"]
+    imgui.text(f"{gd.name}（落点 {ax:.1f}, {az:.1f}）")
+    imgui.separator()
+    if _draw_gen_params(gd, op["values"]):
+        ed.regen_gen_op()         # 实时重生成（失败见下方红字，保留上一版）
+    if op["err"]:
+        imgui.push_style_color(imgui.COLOR_TEXT, 1.0, 0.45, 0.45, 1.0)
+        imgui.text(op["err"])
+        imgui.pop_style_color(1)
+    if imgui.button("完成", u(100), u(28)):
+        ed.close_gen_op()
+    imgui.end()
 
 
 def draw_cp_markers(ed):
