@@ -54,7 +54,7 @@ project/my_track/
   "scene": "场景标识",
   "takeoff": [x, y, z, yaw°],
   "start_is_end": false,
-  "generators": [ {"gid": "g1", "id": "multi_gate", "params": {"n": 5}} ],
+  "generators": [ {"gid": "g1", "id": "rect_gate", "params": {"n": 5}} ],
   "models": [ {"type": "...", "pos": [x,y,z], "toward": [w,x,y,z], "size": [sx,sy,sz],
                "texture": {"选项名": [r,g,b] 或 "tex_0.png"}, "gid": "g1（可省略）"} ],
   "checkpoint": [ {"type": "...", "pos": [x,y,z], "toward": [w,x,y,z], "size": [sx,sy],

@@ -29,6 +29,7 @@ from msp.server import VfcServer
 from screens.flight import FlightScreen   # _msp_state 的 isinstance 判定（app → screens 单向合法）
 from debug_frame_log import FrameLogger, frame_log_enabled  # 卡顿记录仪（FLAME_STUTTER_LOG 门控）
 import ui_scale   # UI 等比缩放（布局像素换算 u()、字号档 font_px、样式表缩放）
+from ttc_face import resolve_sc_font  # .ttc 集合简体字形面选取（防 JP 面日式字形混入）
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +84,12 @@ def load_cjk_font(size_px: int = 24):
     for path in _font_candidates():
         if os.path.exists(path):
             try:
+                # .ttc 集合先选出简体字形面（imgui 恒取第 0 面，而 Noto CJK
+                # ttc 第 0 面是 JP——直/真/骨等字渲染成日式写法）；选不出或
+                # 非 ttc 时原样返回
+                load_path = resolve_sc_font(path)
                 return io.fonts.add_font_from_file_ttf(
-                    path, size_px,
+                    load_path, size_px,
                     glyph_ranges=io.fonts.get_glyph_ranges_chinese_full())
             except Exception:
                 continue

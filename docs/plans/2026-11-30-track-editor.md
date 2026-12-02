@@ -72,7 +72,7 @@ from project_store import (Project, ModelObj, CheckpointObj, GenGroup,
 def _mk_project(pid="p1"):
     return Project(pid=pid, name="我的工程", scene="bando",
                    takeoff=(1.0, 2.0, 3.0, 90.0),
-                   generators=[GenGroup(gid="g1", id="multi_gate",
+                   generators=[GenGroup(gid="g1", id="rect_gate",
                                         params={"n": 3})],
                    models=[ModelObj(type="cube", pos=(1, 2, 3),
                                     toward=(0.7, 0, 0.7, 0), size=(2, 2, 2),
