@@ -11,7 +11,7 @@ from ui_scale import u
 
 from editor.commands import project_state
 from editor.generators import default_params
-from project_store import _PID_RE, import_asset   # _PID_RE=Task 16 标识净化
+from project_store import (_PID_RE, CheckpointObj, ModelObj, import_asset)
 from screens.track_editor import TAKEOFF_UID, snap3
 
 
@@ -139,11 +139,38 @@ def draw_ref_bar(ed):
 
 _TK = {"root": None}
 
+# zenity 过滤器（GTK 原生观感）与 tkinter 过滤器共用这份扩展名清单
+_IMG_EXTS = ("*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp")
+
+
+def _zenity_open_dialog(title):
+    """zenity 文件选择窗（走 GTK，观感与系统一致）。返回路径；
+    取消/出错返回 None（取消与失败不区分，均回退由调用方处理）。"""
+    import shutil
+    import subprocess
+    if shutil.which("zenity") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            ["zenity", "--file-selection", f"--title={title}",
+             "--file-filter=图片 | " + " ".join(_IMG_EXTS),
+             "--file-filter=所有文件 | *"],
+            capture_output=True, text=True, timeout=3600)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # zenity 退出码：0=确认（stdout=所选路径），1=取消，5=超时
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
 
 def system_open_dialog(title):
-    """系统原生文件选择窗（tkinter askopenfilename，用户裁定替代自绘
-    选择器）。阻塞模态；取消返回 None。Tk root 模块级缓存复用（反复
-    建/销毁在部分平台不稳）。"""
+    """系统原生文件选择窗：优先 zenity（GTK 原生观感，用户裁定），
+    无 zenity 时回退 tkinter askopenfilename。阻塞模态；取消返回
+    None。Tk root 模块级缓存复用（反复建/销毁在部分平台不稳）。"""
+    path = _zenity_open_dialog(title)
+    if path is not None:
+        return path
     import tkinter as tk
     from tkinter import filedialog
     if _TK["root"] is None:
@@ -154,7 +181,7 @@ def system_open_dialog(title):
     try:
         path = filedialog.askopenfilename(
             parent=root, title=title,
-            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.webp"),
+            filetypes=[("图片", " ".join(_IMG_EXTS)),
                        ("所有文件", "*.*")])
     finally:
         root.attributes("-topmost", False)
@@ -204,14 +231,21 @@ def draw_sel_panel(ed):
     elif len(objs) == 1:
         _draw_single_obj(ed, objs[0])
     elif objs:
-        # 多选分支（简报 else 会让“仅选起飞标记”落进“已选 0 件”——
-        # 实现裁定改为 elif，仅起飞标记时只显示下方位姿编辑）
-        imgui.text(f"已选 {len(objs)} 件（+起飞标记）"
-                   if TAKEOFF_UID in ed.selection else f"已选 {len(objs)} 件")
-        if imgui.button("删除所选", u(120), u(28)):
-            ed.delete_selected()
-        if imgui.button("复制所选", u(120), u(28)):
-            ed.copy_selected()
+        # 恰好选中一个生成器组（组是原子单位，整组选择必然落此分支）：
+        # 生成器卡片 + 组级变换编辑（用户裁定）
+        gid = _sole_group_gid(objs)
+        if gid is not None:
+            _draw_group_panel(ed, gid, objs)
+        else:
+            # 多选分支（简报 else 会让“仅选起飞标记”落进“已选 0 件”——
+            # 实现裁定改为 elif，仅起飞标记时只显示下方位姿编辑）
+            imgui.text(f"已选 {len(objs)} 件（+起飞标记）"
+                       if TAKEOFF_UID in ed.selection
+                       else f"已选 {len(objs)} 件")
+            if imgui.button("删除所选", u(120), u(28)):
+                ed.delete_selected()
+            if imgui.button("复制所选", u(120), u(28)):
+                ed.copy_selected()
     if TAKEOFF_UID in ed.selection and len(objs) <= 1:
         tk = ed.proj.takeoff
         # 数值编辑撤销：首帧 changed 记快照（ed.panel_before），widget 失焦
@@ -233,6 +267,72 @@ def draw_sel_panel(ed):
             if snap is not None:
                 ed.commit_takeoff(snap)
     imgui.end()
+
+
+def _sole_group_gid(objs) -> "str | None":
+    """选中集合恰为一个生成器组时返回其 gid（成员全为模型/检查点、同 gid
+    且非 None）；否则 None（普通多选/含参考图）"""
+    if not objs or not all(isinstance(o, (ModelObj, CheckpointObj))
+                           for o in objs):
+        return None
+    gids = {o.gid for o in objs}
+    return gids.pop() if len(gids) == 1 and next(iter(gids)) is not None \
+        else None
+
+
+def _grp_sess(ed, gid):
+    """组级编辑会话（首帧建立）：{state: 编辑前工程快照, scale: 缩放显示值}"""
+    key = ("grp", gid)
+    sess = ed.panel_before.get(key)
+    if sess is None:
+        sess = {"state": project_state(ed.proj), "scale": 1.0}
+        ed.panel_before[key] = sess
+    return sess
+
+
+def _draw_group_panel(ed, gid, objs):
+    """选中一个生成器组的面板：件数 + 生成器卡片（改参重生成入口）+
+    组级变换（位置=质心 / 姿态=组朝向 / 整体缩放——单轴对组无效）。"""
+    grp = next((g for g in ed.proj.generators if g.gid == gid), None)
+    imgui.text(f"生成器组：{len(objs)} 件")
+    _draw_generator_card(ed, objs[0])
+    if grp is None:
+        return
+    key = ("grp", gid)
+    # 位置：显示组质心，增量平移（改多少挪多少，多控件可叠加）
+    c = ed.group_centroid(gid)
+    changed, v = imgui.input_float3("位置", *c, format="%.2f")
+    if changed:
+        _grp_sess(ed, gid)
+        ed.group_move(gid, (v[0] - c[0], v[1] - c[1], v[2] - c[2]))
+    if imgui.is_item_deactivated_after_edit():
+        ed.commit_group_edit(key)
+    # 姿态（欧拉度，与单件面板同款约定）：增量旋转绕质心，组朝向同步
+    q = glm.quat(*grp.toward)
+    e = glm.degrees(glm.eulerAngles(q))            # (pitch, yaw, roll)
+    changed, ev = imgui.input_float3("姿态°", *e)
+    if changed:
+        _grp_sess(ed, gid)
+        qn = glm.quat(glm.radians(glm.vec3(*ev)))
+        ed.group_rotate(gid, qn * glm.inverse(q))
+    if imgui.is_item_deactivated_after_edit():
+        ed.commit_group_edit(key)
+    # 整体缩放：显示值=会话内累计因子（相对会话起点 1.0）
+    sess = ed.panel_before.get(key)
+    changed, sv = imgui.input_float("整体缩放",
+                                    sess["scale"] if sess else 1.0,
+                                    step=0.1)
+    if changed:
+        sess = _grp_sess(ed, gid)
+        if sv > 0.05 and sess["scale"] > 0.05:
+            ed.group_scale(gid, sv / sess["scale"])
+        sess["scale"] = sv
+    if imgui.is_item_deactivated_after_edit():
+        ed.commit_group_edit(key)
+    if imgui.button("删除所选", u(120), u(28)):
+        ed.delete_selected()
+    if imgui.button("复制所选", u(120), u(28)):
+        ed.copy_selected()
 
 
 def _draw_single_obj(ed, o):
@@ -285,17 +385,39 @@ def _draw_single_obj(ed, o):
             if snap is not None:
                 ed.commit_obj_transform(o, snap)
     else:
-        changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
-                                         *(o.size + (1.0,) * (3 - n))[:3],
-                                         format="%.2f")
-        if changed:
-            ed.panel_before.setdefault(key, snap3(o))
-            o.size = tuple(sv[:n])
-            ed.apply_transform(o)
-        if imgui.is_item_deactivated_after_edit():
-            snap = ed.panel_before.pop(key, None)
-            if snap is not None:
-                ed.commit_obj_transform(o, snap)
+        if getattr(o, "gid", None):
+            # 生成器组成员：单轴缩放无效——只提供整体等比缩放（会话内
+            # 显示值=相对会话起点的累计因子，改值即按比值施加）
+            gkey = ("gscale", o.uid)
+            disp = ed.panel_before.get(gkey)
+            changed, sv = imgui.input_float("整体缩放",
+                                            disp[1] if disp else 1.0,
+                                            step=0.1)
+            if changed:
+                if disp is None:
+                    disp = (snap3(o), 1.0)
+                    ed.panel_before[gkey] = disp
+                if sv > 0.05 and disp[1] > 0.05:
+                    f = sv / disp[1]
+                    o.size = tuple(max(0.05, v * f) for v in o.size)
+                    ed.apply_transform(o)
+                ed.panel_before[gkey] = (disp[0], sv)
+            if imgui.is_item_deactivated_after_edit():
+                snap = ed.panel_before.pop(gkey, None)
+                if snap is not None:
+                    ed.commit_obj_transform(o, snap[0])
+        else:
+            changed, sv = imgui.input_float3("尺寸" if n == 3 else "缩放",
+                                             *(o.size + (1.0,) * (3 - n))[:3],
+                                             format="%.2f")
+            if changed:
+                ed.panel_before.setdefault(key, snap3(o))
+                o.size = tuple(sv[:n])
+                ed.apply_transform(o)
+            if imgui.is_item_deactivated_after_edit():
+                snap = ed.panel_before.pop(key, None)
+                if snap is not None:
+                    ed.commit_obj_transform(o, snap)
     # 材质替换（模型）
     if isinstance(o, ModelObj) and o.type in ed.barrier_defs:
         _draw_texture_editor(ed, o)

@@ -15,10 +15,13 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class GenGroup:
-    """生成器组：gid=组标识（工程内唯一），id=barrier/generators 下生成器"""
+    """生成器组：gid=组标识（工程内唯一），id=barrier/generators 下生成器。
+    toward=组朝向 (w,x,y,z)：组的共用局部坐标系基准（整组旋转时同步更新，
+    旧档缺字段回退单位四元数）"""
     gid: str
     id: str
     params: dict = field(default_factory=dict)
+    toward: tuple = (1.0, 0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -139,7 +142,10 @@ def load_project(pid: str, root="project") -> Project:
                    takeoff=_vec(data.get("takeoff", (0, 2, 0, 0)), 4, "takeoff"),
                    start_is_end=bool(data.get("start_is_end", False)),
                    generators=[GenGroup(gid=str(g["gid"]), id=str(g["id"]),
-                                        params=dict(g.get("params", {})))
+                                        params=dict(g.get("params", {})),
+                                        toward=_vec(g.get("toward",
+                                                          (1, 0, 0, 0)), 4,
+                                                    "toward"))
                                for g in data.get("generators", [])],
                    models=[parse_model_entry(e) for e in data.get("models", [])],
                    checkpoints=[parse_checkpoint_entry(e)
@@ -158,7 +164,8 @@ def save_project(proj: Project, root="project") -> None:
     data = {"name": proj.name, "scene": proj.scene,
             "takeoff": list(proj.takeoff),
             "start_is_end": proj.start_is_end,
-            "generators": [{"gid": g.gid, "id": g.id, "params": g.params}
+            "generators": [{"gid": g.gid, "id": g.id, "params": g.params,
+                            "toward": list(g.toward)}
                            for g in proj.generators],
             "models": [model_entry(m) for m in proj.models],
             "checkpoint": [checkpoint_entry(c) for c in proj.checkpoints],
