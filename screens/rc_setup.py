@@ -36,13 +36,15 @@ def joystick_devices():
     return [(i, pygame.joystick.Joystick(i).get_name())
             for i in range(pygame.joystick.get_count())]
 
-def _bar(label, value, lo, hi):
-    """通道预览条"""
+def _bar(label, value, lo, hi, invert=False):
+    """通道预览条。invert=True 时反向填充（俯仰杆义拉杆=+，条形随物理
+    杆向显示：推满=满格），避免推杆时条反而变空的直觉错位"""
     imgui.text(f"{label}")
     imgui.same_line(u(90))
     # pyimgui 2.0 运行期调整：progress_bar 第二参为 size 元组而非 (size_x, size_y)，
     # brief 原式 0.0,18 传参报 TypeError，按 brief 注用仅 fraction 形式
-    imgui.progress_bar((value - lo) / (hi - lo))
+    frac = (value - lo) / (hi - lo)
+    imgui.progress_bar(1.0 - frac if invert else frac)
 
 class RCSetupScreen(Screen):
     def enter(self, app):
@@ -154,10 +156,14 @@ class RCSetupScreen(Screen):
         _, b.inverted = imgui.checkbox("反向", b.inverted)
         imgui.pop_id()
     def _preview_bar(self, key, ch):
-        """通道预览条：油门 0..1、其余 −1..1 映射到进度比例，宽度 150 对齐各列"""
+        """通道预览条：油门 0..1、其余 −1..1 映射到进度比例，宽度 150 对齐各列。
+        俯仰反向填充（拉杆=+ 杆义下，条形随物理杆向：推满=满格）"""
         v = getattr(ch, key)
         lo, hi = (0.0, 1.0) if key == "throttle" else (-1.0, 1.0)
-        imgui.progress_bar((v - lo) / (hi - lo), (u(150), 0))
+        frac = (v - lo) / (hi - lo)
+        if key == "pitch":
+            frac = 1.0 - frac
+        imgui.progress_bar(frac, (u(150), 0))
     def _safe_joystick(self):
         """取当前设备手柄；断开/索引越界/构造异常返回 None（裸取会抛 pygame.error）"""
         if self._dev_index >= pygame.joystick.get_count():
@@ -415,8 +421,8 @@ class RCSetupScreen(Screen):
             _bar("油门", tmp_ch.throttle, 0, 1)
             _bar("偏航", tmp_ch.yaw, -1, 1)
             _bar("横滚", tmp_ch.roll, -1, 1)
-            _bar("俯仰", tmp_ch.pitch, -1, 1)
-            imgui.text("俯仰方向：推杆低头（−），拉杆抬头（+）")
+            _bar("俯仰", tmp_ch.pitch, -1, 1, invert=True)
+            imgui.text("俯仰方向：推杆低头（−），拉杆抬头（+）；条形随杆向（推满=满格）")
             left, right = self._verify_demo_offsets(wz, tmp_ch)
             self._draw_stick_demo(left, right, active=(True, True))
             if imgui.button("完成并保存", u(200), u(40)):
