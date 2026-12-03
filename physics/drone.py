@@ -313,7 +313,9 @@ class FlightController:
         二期扩展（缺省参数保证一期三参调用零修改）：boxes = 本帧激活模式集合
         （eval_boxes 求值结果）。virtual_fc=True 时 ARM 门控生效——ARM 激活且油门
         <ARM_THROTTLE_MAX 才解锁，加锁期间电机归零、每帧清 PID；virtual_fc=False
-        门控整段跳过（一期行为不变）。反乌龟接管门槛（Task 54）不读本帧 boxes
+        门控整段跳过（一期行为不变），但 Airmode 状态机两模式共用（用户
+        2026-12-03 裁定：virtual.airmode 永久开关在参数模式同样生效，见 update
+        内 else 分支）。反乌龟接管门槛（Task 54）不读本帧 boxes
         ——按解锁成功瞬间 box21 两态锁存 _flip_over_latched（core.c tryArm
         L528-533，飞行中不跟随开关，加锁清零；用户 2026-11-14 实机经验裁定）。
         angles_deg = (roll, pitch, yaw) 杆义姿态角
@@ -375,6 +377,19 @@ class FlightController:
                 self._airmode_latched = False
                 self._last_motors = [0.0] * 4   # 加锁=零负载（电池空载回弹）
                 return [0.0, 0.0, 0.0, 0.0]
+        else:
+            # 参数模式 Airmode（用户 2026-12-03 裁定：开关进参数页）：无 ARM/
+            # box 门控——armed 概念恒真（一期无解锁门控），唯一使能源 =
+            # virtual.airmode 永久开关（参数页 checkbox 与 MSP 37 同源写方）。
+            # 锁存语义与上方 vfc 分支同构：开关开 ∧ 油门 ≥ 阈值 → 置位（油门
+            # 收回不清——零油门保 PID 控制权限）；开关关 → 立即清零（对应
+            # core.c enabled 走 false 即清的 else 分支；无加锁清除路径——
+            # 参数模式无 armed，disarm() 的显式清零仍可达）
+            if self._params.virtual.airmode:
+                if ch.throttle >= AIRMODE_ACTIVATE_THROTTLE:
+                    self._airmode_latched = True
+            else:
+                self._airmode_latched = False
         rt = self._tune.rate_type
         targets = (rate_setpoint(ch.roll, self._tune.rate["roll"], rt),
                    rate_setpoint(ch.pitch, self._tune.rate["pitch"], rt),

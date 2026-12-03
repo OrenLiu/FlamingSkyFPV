@@ -5,6 +5,7 @@
 工程 config 是 track config 的超集：多 generators[]（生成器组）、
 references[]（参考图）、条目 gid（生成器组归属，序列化字段）。
 uid 为运行时选择标识，永不序列化。"""
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -241,6 +242,29 @@ import re
 import shutil
 
 _PID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")   # 工程标识白名单
+
+
+def auto_pid(text, unique_root=None) -> str:
+    """名称 → 自动生成合法标识（用户裁定：UI 不再要求手填标识）。
+    含非 ASCII 字符时取整段文本 UTF-8 的 sha256 哈希前 16 位（前缀 h_
+    标示来源）；否则保留字母数字与 _-，其余字符（非法/空白）替换为
+    下划线；空文本回退 "untitled"。结果 ≤64 字符、恒过 _PID_RE。
+    unique_root 给定时保证返回值在该根目录下不与现存目录冲突（冲突
+    追加 -2/-3…后缀）；None 不做冲突检查（导出走同名覆盖语义）。"""
+    text = text or ""
+    if any(ord(c) > 127 for c in text):
+        pid = "h_" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    else:
+        pid = re.sub(r"[^A-Za-z0-9_\-]", "_", text) or "untitled"
+    if len(pid) > 64:
+        pid = pid[:64]
+    if unique_root is not None:
+        base, i = pid, 2
+        while (Path(unique_root) / pid).exists():
+            suf = f"-{i}"
+            pid = base[:64 - len(suf)] + suf
+            i += 1
+    return pid
 
 
 @dataclass

@@ -10,8 +10,11 @@ import imgui
 from ui_scale import u
 
 from editor.commands import project_state
-from project_store import (_PID_RE, CheckpointObj, ModelObj, import_asset)
+from project_store import (CheckpointObj, ModelObj, auto_pid, import_asset)
 from screens.track_editor import TAKEOFF_UID, snap3
+
+CP_FOOTER_H = 46  # 检查点面板底部开关行高（分隔线+复选框，含内边距；
+                  # 子区域高度扣除用，与无人机参数页固定底条同款模式）
 
 
 def draw_ui(ed):
@@ -40,11 +43,10 @@ def draw_menu_bar(ed):
                 ed.save()
             if imgui.menu_item("另存为…")[0]:
                 ed.close_gen_op()      # 新操作：先收口实时调参会话
-                ed.dialog = ("save_as", {"pid": ed.proj.pid,
-                                         "name": ed.proj.name})
+                ed.dialog = ("save_as", {"name": ed.proj.name})
             if imgui.menu_item("导出为赛道…")[0]:
                 ed.close_gen_op()
-                ed.dialog = ("export", {"tid": ed.proj.pid})
+                ed.dialog = ("export", {"name": ed.proj.name})
             imgui.separator()
             if imgui.menu_item("退出", None, False,
                                hasattr(ed, "request_quit"))[0]:
@@ -194,6 +196,9 @@ def draw_cp_panel(ed):
     imgui.set_next_window_size(u(300), u(300))
     imgui.begin("检查点",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE)
+    # 列表滚动区 + 底部开关常驻：检查点多时子区域内滚，开关留在子区域
+    # 外不随滚轮（用户裁定：底部操作区常驻可达）
+    imgui.begin_child("cp_list", height=-u(CP_FOOTER_H))
     cps = ed.proj.checkpoints
     for i, c in enumerate(cps):
         selected = c.uid in ed.selection
@@ -214,6 +219,18 @@ def draw_cp_panel(ed):
         if imgui.arrow_button("dn", imgui.DIRECTION_DOWN) and i < len(cps) - 1:
             ed.reorder_checkpoint(i, i + 1)
         imgui.pop_id()
+    imgui.end_child()
+    # 起始门兼终点门开关（固定底条，子区域外不随滚轮）：数据层
+    # start_is_end 已全线贯通（存取/导出/race 圈序），此处仅暴露 UI；
+    # 翻转走撤销栈与「切换覆盖方式」同款
+    imgui.separator()
+    changed, val = imgui.checkbox("起始门兼终点门", ed.proj.start_is_end)
+    if changed:
+        def _set_start_is_end():
+            ed.proj.start_is_end = val
+        ed.undo.commit(ed.proj, "起始门兼终点门", _set_start_is_end)
+    if imgui.is_item_hovered():
+        imgui.set_tooltip("开启后首门同时作为每圈终点门（末圈穿首门即完赛）")
     imgui.end()
 
 
@@ -478,7 +495,6 @@ def _draw_generator_card(ed, o):
     gd = next((x for x in ed.asset_gens if x.id == g.id), None)
     imgui.separator()
     imgui.text(f"生成器：{gd.name if gd else g.id}")
-    imgui.text(f"组 {g.gid}")
     if imgui.button("编辑参数并重新生成…", u(180), u(28)):
         # 与新建同款左下角实时调参浮窗（用户裁定，替代中间大弹窗）
         err = ed.start_gen_op_edit(g.gid)
@@ -501,8 +517,7 @@ def draw_object_bar(ed):
     if imgui.collapsing_header("生成器",
                                flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for g in ed.asset_gens:
-            if imgui.selectable(f"{g.name} ({g.id})",
-                                ed.place == ("gen", g.id))[0]:
+            if imgui.selectable(g.name, ed.place == ("gen", g.id))[0]:
                 # Blender 式使用流程（用户裁定）：点生成器→进放置模式→
                 # 视口点落点→左下角浮窗实时调参（先收口进行中的会话）
                 ed.close_gen_op()
@@ -510,14 +525,12 @@ def draw_object_bar(ed):
     if imgui.collapsing_header("基础模型",
                                flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for bd in sorted(ed.barrier_defs.values(), key=lambda b: b.name):
-            if imgui.selectable(f"{bd.name} ({bd.id})",
-                                ed.place == ("model", bd.id))[0]:
+            if imgui.selectable(bd.name, ed.place == ("model", bd.id))[0]:
                 ed.place = ("model", bd.id)
     if imgui.collapsing_header("检查点",
                                flags=imgui.TREE_NODE_DEFAULT_OPEN)[0]:
         for cd in sorted(ed.cp_defs.values(), key=lambda c: c.name):
-            if imgui.selectable(f"{cd.name} ({cd.id})",
-                                ed.place == ("checkpoint", cd.id))[0]:
+            if imgui.selectable(cd.name, ed.place == ("checkpoint", cd.id))[0]:
                 ed.place = ("checkpoint", cd.id)
     # 无效资产：禁用态提示（spec §8——不可选但可见）
     for name in ed.invalid_barrier_names:
@@ -606,7 +619,7 @@ def draw_gen_op_panel(ed):
         if op.get("handle"):                # 创建手柄启动的新会话
             imgui.text(f"{gd.name}（手柄新建）")
         else:
-            imgui.text(f"{gd.name}（编辑组 {op['gid']}）")
+            imgui.text(f"{gd.name}（编辑组）")
     else:
         ax, _, az = op["anchor"]
         imgui.text(f"{gd.name}（落点 {ax:.1f}, {az:.1f}）")
@@ -770,21 +783,19 @@ def draw_popups(ed):
     if title:
         imgui.open_popup(title)
         if imgui.begin_popup_modal(title, flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
-            # 预填种子：工具栏 save_as 弹窗存 "pid"、export 存 "tid"（Task 13
-            # 实现与简报 Step 2 键名不一致——此处两者兼容，行为=预填工程 pid）
-            pid = _input("pid", "标识（目录名）",
-                         payload.get("pid", payload.get("tid", "")))
             name = _input("name", "名称", payload.get("name", ed.proj.name))
             if imgui.button("确定", u(100), u(30)):
-                # 标识净化（安全，控制器裁定）：进 store 前先白名单校验——
-                # export_track 不校验 track_id，放行 "../" 会越出 track/ 落盘
-                if not _PID_RE.match(pid or ""):
-                    payload["error"] = (f"非法标识: {pid!r}"
-                                        "（仅字母数字_-，≤64 字符）")
-                else:
-                    err = (ed.save_as(pid, name) if kind == "save_as"
-                           else ed.export(pid))
-                    ed.dialog = ("error", {"msg": err}) if err else None
+                # 标识自动生成（用户裁定）：不再手填——从名称派生（非法/
+                # 空白字符换下划线，非 ASCII 取文本哈希），恒过白名单
+                # （export_track 不校验 track_id，手填 "../" 会越出 track/
+                # 落盘——自动生成即天然安全）。另存为须避开现存工程目录
+                # （冲突自动加后缀）；导出同名覆盖（导出即最新语义）
+                pid = auto_pid(name,
+                               unique_root="project" if kind == "save_as"
+                               else None)
+                err = (ed.save_as(pid, name) if kind == "save_as"
+                       else ed.export(pid))
+                ed.dialog = ("error", {"msg": err}) if err else None
             imgui.same_line()
             if imgui.button("取消", u(100), u(30)):
                 ed.dialog = None

@@ -2,7 +2,7 @@
 import imgui
 from ui_scale import u
 from .base import Screen
-from project_store import (_PID_RE, copy_project, create_project,
+from project_store import (auto_pid, copy_project, create_project,
                            delete_project, list_projects)
 
 
@@ -34,7 +34,7 @@ class EditorSelectScreen(Screen):
         imgui.set_cursor_pos((list_x, h * 0.24))
         imgui.begin_child("##list", list_w, h * 0.62, border=True)
         for info in self.projects:
-            label = (f"{info.name}  ({info.pid})"
+            label = (info.name
                      + ("" if info.valid else f"  [损坏: {info.error}]"))
             # invalid 标红不可选（控制器裁定）：文本染红提示 + 选中门控
             # info.valid（简报的 and info.valid 分支）；push/pop 按进 selectable
@@ -50,11 +50,11 @@ class EditorSelectScreen(Screen):
         imgui.set_cursor_pos((col_x, h * 0.24))
         imgui.begin_group()
         if imgui.button("新建工程…", u(200), u(44)):
-            self.dialog = ("new", {"pid": "", "name": "", "scene": None})
+            self.dialog = ("new", {"name": "", "scene": None})
         if imgui.button("编辑", u(200), u(44)) and self.selected:
             self._edit()
         if imgui.button("复制…", u(200), u(44)) and self.selected:
-            self.dialog = ("copy", {"pid": "", "src": self.selected})
+            self.dialog = ("copy", {"src": self.selected})
         if imgui.button("删除…", u(200), u(44)) and self.selected:
             self.dialog = ("del", {"pid": self.selected})
         if imgui.button("返回", u(200), u(44)):
@@ -69,6 +69,11 @@ class EditorSelectScreen(Screen):
         from project_store import load_project
         self.app.switch(TrackEditorScreen(load_project(self.selected)))
 
+    def _name_of(self, pid) -> str:
+        """pid → 显示名（列表里的名称；查不到回退 pid 本身）"""
+        return next((i.name or i.pid for i in self.projects if i.pid == pid),
+                    pid)
+
     def _render_dialog(self):
         """新建（含场景下拉）/复制/删除确认弹窗。"""
         if self.dialog is None:
@@ -79,7 +84,7 @@ class EditorSelectScreen(Screen):
             imgui.open_popup("删除工程")
             if imgui.begin_popup_modal("删除工程",
                                        flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
-                imgui.text(f"确定删除工程 {p['pid']}？不可恢复。")
+                imgui.text(f"确定删除工程 {self._name_of(p['pid'])}？不可恢复。")
                 if imgui.button("删除", u(90), u(30)):
                     delete_project(p["pid"])
                     self.projects = list_projects()
@@ -94,9 +99,6 @@ class EditorSelectScreen(Screen):
         imgui.open_popup(title)
         if imgui.begin_popup_modal(title,
                                    flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
-            changed, v = imgui.input_text("标识（目录名）", p["pid"], 64)
-            if changed:
-                p["pid"] = v
             if kind == "new":
                 changed, v = imgui.input_text("名称", p["name"], 64)
                 if changed:
@@ -105,22 +107,26 @@ class EditorSelectScreen(Screen):
                 cur = p["scene"] or (scenes[0].dir.name if scenes else "")
                 if imgui.begin_combo("场景", cur):
                     for s in scenes:
-                        if imgui.selectable(f"{s.name} ({s.dir.name})",
-                                            s.dir.name == cur)[0]:
+                        if imgui.selectable(s.name, s.dir.name == cur)[0]:
                             p["scene"] = s.dir.name
                     imgui.end_combo()
+            else:
+                # 复制：提示副本来源（标识将从该名称自动生成）
+                imgui.text(f"来源：{self._name_of(p['src'])}")
             if imgui.button("确定", u(90), u(30)):
-                # 标识净化（安全，控制器裁定）：进 store 前先白名单校验，
-                # 不过则弹窗内报错不关闭（复用简报的 error 显示分支）
-                if not _PID_RE.match(p["pid"] or ""):
-                    p["error"] = (f"非法工程标识: {p['pid']!r}"
-                                  "（仅字母数字_-，≤64 字符）")
+                # 标识自动生成（用户裁定）：不再手填——从名称派生（非法/
+                # 空白字符换下划线，非 ASCII 取文本哈希），冲突自动加后缀
+                if kind == "new" and not (p["name"] or "").strip():
+                    p["error"] = "名称不能为空"
                 else:
                     try:
                         if kind == "new":
-                            create_project(p["pid"], p["name"], p["scene"])
+                            pid = auto_pid(p["name"], unique_root="project")
+                            create_project(pid, p["name"].strip(), p["scene"])
                         else:
-                            copy_project(p["src"], p["pid"])
+                            pid = auto_pid(self._name_of(p["src"]),
+                                           unique_root="project")
+                            copy_project(p["src"], pid)
                         self.projects = list_projects()
                         self.dialog = None
                     except (ValueError, OSError) as e:

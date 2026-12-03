@@ -453,6 +453,17 @@ class DroneParamsScreen(Screen):
                                default=d.tpa_percent)
         p.tpa_breakpoint = _input("TPA 断点", p.tpa_breakpoint, 0.05,
                                   default=d.tpa_breakpoint)
+        # Airmode 永久开关（用户 2026-12-03 裁定）：参数模式直接可编辑——零油门
+        # 保留姿态控制权限（drone.py update 状态机：油门过 25% 后锁存激活）。
+        # 写 virtual.airmode（与 MSP SET_FEATURE_CONFIG(37) 地面站 Features 页
+        # 同源同字段）；虚拟飞控模式写方在地面站，参数页不重复展示
+        imgui.push_id("Airmode")
+        _, p.virtual.airmode = imgui.checkbox("##开关", p.virtual.airmode)
+        if _revert_icon(d.virtual.airmode, p.virtual.airmode):
+            p.virtual.airmode = d.virtual.airmode
+        imgui.pop_id()
+        imgui.same_line()
+        imgui.text("Airmode（零油门保留姿态控制）")
         imgui.separator()
 
         imgui.text("机体")

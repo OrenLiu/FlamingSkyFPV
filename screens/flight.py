@@ -9,7 +9,6 @@ import imgui
 import pygame
 import soup3D
 from .base import Screen
-from input.joystick import JoystickInput
 from physics.drone import (ARM_THROTTLE_MAX, BOX_ARM,
                            FlightController, eval_boxes)
 from physics.world import (FlightWorld, bullet_to_render, compose_camera_quat,
@@ -762,7 +761,7 @@ class FlightScreen(Screen):
         self._cam_quat = cam
         # 判罚红条到时自动复位（用户改定；帧尾检查——dq 事件在上方 tick 循环产生）
         self._check_dq_timeout()
-        self._ch = ch   # HUD 用
+        self._ch = ch   # flight_snapshot 杆量缓存（快照首键；HUD 已移除）
 
     def render_scene(self):
         """逐帧直渲场景模型与赛道障碍物（抽取至 static_render 共用编辑器）"""
@@ -789,15 +788,14 @@ class FlightScreen(Screen):
             imgui.end()
             return
         if self.app.drone_params.virtual_fc:
-            # 虚拟飞控模式（设计 §9）：一期 HUD（含输入徽标）隐藏，改渲 OSD。
-            # 隐含约定（Task 39 点名）：此处分派每帧读 drone_params.virtual_fc，
-            # 而图集烘焙脏标记是 enter/reload 时的缓存判定——两处同源不同时。
-            # 依据是 virtual_fc 仅参数页转换可变（见 enter 的脏标记注释），
-            # 飞行页存活期间两值恒一致；若未来允许飞行中切换 virtual_fc，
-            # 须同步引入烘焙脏标记失效（仅改此处会 OSD/HUD 双缺或双绘）
+            # 虚拟飞控模式（设计 §9）：渲 OSD。隐含约定（Task 39 点名）：
+            # 此处分派每帧读 drone_params.virtual_fc，而图集烘焙脏标记是
+            # enter/reload 时的缓存判定——两处同源不同时。依据是 virtual_fc
+            # 仅参数页转换可变（见 enter 的脏标记注释），飞行页存活期间两值
+            # 恒一致；若未来允许飞行中切换 virtual_fc，须同步引入烘焙脏标记
+            # 失效。参数模式无叠加层（用户 2026-12-03 裁定：一期左上角 HUD
+            # 数据窗口整体移除）
             self._render_osd()
-        else:
-            self._render_hud()
         if self._race is not None:
             self._render_race_ui()
         self._render_esc_menu()
@@ -834,36 +832,6 @@ class FlightScreen(Screen):
             x, y = ox + c * cw, oy + r * ch
             dl.add_image(tex, (x, y), (x + cw, y + ch),
                          (u0, v0), (u0 + u_step, v0 + v_step), col)
-
-    def _render_hud(self):
-        v = self._world.velocity
-        speed = math.sqrt(sum(x * x for x in v))
-        alt = self._world.pos[2]
-        roll, pitch, yaw = self._world.euler_deg
-        imgui.set_next_window_position(u(24), u(24))
-        imgui.push_style_color(imgui.COLOR_WINDOW_BACKGROUND, 0, 0, 0, 0.35)
-        imgui.begin("##hud", flags=imgui.WINDOW_NO_TITLE_BAR |
-                    imgui.WINDOW_ALWAYS_AUTO_RESIZE)
-        ch = getattr(self, "_ch", None)
-        imgui.text(f"高度 {alt:5.1f} m   速度 {speed:4.1f} m/s")
-        imgui.text(f"横滚 {roll:5.0f}° 俯仰 {pitch:5.0f}° 偏航 {yaw:5.0f}°")
-        if ch:
-            imgui.text(f"油门 {ch.throttle * 100:3.0f}%")
-        # 输入来源徽标：手柄显示设备名；未连接/已断开时如实提示。主四通道有未绑定
-        # 路数时追加计数提示（全绑定不显示）。徽标跟随实际输入源（rc_input）——
-        # 配置为手柄但已拔出（自动拾取前）时也如实反映断开态
-        rc = self.app.rc_config
-        n = 0
-        if isinstance(self.app.rc_input, JoystickInput):
-            src = rc.device_name or "手柄"
-            n = sum(1 for c in ("throttle", "yaw", "roll", "pitch")
-                    if rc.mappings[c].axis < 0)
-        else:
-            src = "手柄已断开" if getattr(self.app, "joystick_lost", False) else "未连接手柄"
-        imgui.text(f"输入: {src}" + (f"（{n} 路未绑定）" if n else ""))
-        imgui.text("Esc 暂停菜单")
-        imgui.end()
-        imgui.pop_style_color(1)
 
     # ---- 竞速比赛接线（三期） ----
     def _build_race_state(self) -> RaceState:
