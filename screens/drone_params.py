@@ -413,6 +413,7 @@ class DroneParamsScreen(Screen):
         cur = RATE_TYPES.index(p.rate_type) if p.rate_type in RATE_TYPES else 0
         imgui.push_id("Rate 类型")
         _, picked = imgui.combo("##类型", cur, RATE_TYPES)
+        imgui.same_line()   # combo 后光标已移到下一行，回退图标须拉回同行
         if _revert_icon(d.rate_type, RATE_TYPES[picked]):
             picked = RATE_TYPES.index(d.rate_type)
         imgui.pop_id()
@@ -459,6 +460,7 @@ class DroneParamsScreen(Screen):
         # 同源同字段）；虚拟飞控模式写方在地面站，参数页不重复展示
         imgui.push_id("Airmode")
         _, p.virtual.airmode = imgui.checkbox("##开关", p.virtual.airmode)
+        imgui.same_line()   # 复选框后光标已移到下一行，回退图标须拉回同行
         if _revert_icon(d.virtual.airmode, p.virtual.airmode):
             p.virtual.airmode = d.virtual.airmode
         imgui.pop_id()
@@ -510,6 +512,7 @@ class DroneParamsScreen(Screen):
         db = d.battery
         imgui.push_id("真实电池模拟")
         _, b.sim_enabled = imgui.checkbox("##开关", b.sim_enabled)
+        imgui.same_line()   # 同 Airmode：回退图标拉回复选框同行
         if _revert_icon(db.sim_enabled, b.sim_enabled):
             b.sim_enabled = db.sim_enabled
         imgui.pop_id()
@@ -520,6 +523,7 @@ class DroneParamsScreen(Screen):
             cur = next((i for i, (k, _) in enumerate(choices) if k == b.chem), 0)
             imgui.push_id("电池类型")
             _, picked = imgui.combo("##类型", cur, [lab for _, lab in choices])
+            imgui.same_line()   # 同 Rate 类型：回退图标拉回 combo 同行
             if _revert_icon(db.chem, choices[picked][0]):
                 picked = next(i for i, (k, _) in enumerate(choices)
                               if k == db.chem)
