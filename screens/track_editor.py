@@ -40,6 +40,8 @@ log = logging.getLogger(__name__)
 TAKEOFF_UID = -1        # 起飞位姿的保留选择标识
 CTRL_MOVE_STEP = 0.5    # 精准模式步进（spec §4.3）
 GIZMO_SCREEN_PX = 90.0  # 手柄轴的屏幕长度基准（像素）
+HANDLE_PX = 14.0        # 创建手柄标记的屏幕半径基准（像素）
+HANDLE_COL = (0.35, 0.95, 0.5, 1.0)   # 创建手柄标记色（绿，区别于选中黄）
 
 
 def _qmul_tuple(qd: glm.quat, q0: tuple) -> tuple:
@@ -64,19 +66,17 @@ def _restore3(o, t) -> None:
         o.pos, o.toward, o.size = t
 
 
-def _apply_gmeta(objs, pos, toward, scale) -> None:
-    """把组变换元数据 (pos, toward, scale) 施加到新生成的物件列表：
-    质心对齐 pos → toward 旋转（pos+toward 一起，绕对齐点）→ scale 等比
-    （size+pos）——编辑重生成保留整组缩放/旋转/位置。"""
-    c = glm.vec3(0.0)
-    for o in objs:
-        c += glm.vec3(*o.pos)
-    c /= len(objs)
+def _apply_gmeta(objs, origin, toward, scale) -> None:
+    """把组变换施加到新生成的物件列表（origin=组锚点，即生成器脚本
+    局部系原点 (0,0,0) 的世界位置，直接取自 GenGroup.pos）：
+    world = origin + q·(local·scale)，toward 随组旋转、size 等比缩放。
+    锚点是脚本原点而非重算的质心——调参增删构件（如方形单门勾选
+    左右件）时生成帧不动，不引发整组平移。"""
     q = glm.quat(*toward)
-    anchor = glm.vec3(*pos)
+    o0 = glm.vec3(*origin)
     for o in objs:
         o.toward = _qmul_tuple(q, tuple(o.toward))
-        p = anchor + q * ((glm.vec3(*o.pos) - c) * scale)
+        p = o0 + q * (glm.vec3(*o.pos) * scale)
         o.pos = (p.x, p.y, p.z)
         o.size = tuple(v * scale for v in o.size)
 
@@ -433,6 +433,33 @@ class TrackEditorScreen(Screen):
         segs += takeoff_segments(self.proj.takeoff, TAKEOFF_UID in self.selection)
         if self._lines is not None and segs:
             self._lines.draw(segs, view, proj, width=u(1))
+        # 4.5) 创建手柄标记（选中组携带的再生成入口）：面向相机的绿色
+        # 菱形、恒定屏幕像素、关深度测试不被遮挡；悬停提亮
+        hov = self._handle_hover()
+        h_norm, h_hot = [], []
+        for i, (carrier, h, g) in enumerate(self._selected_handles()):
+            p = self._handle_marker_world(g, h)
+            if glm.distance(self.cam_pos, p) < 1e-6:
+                continue                     # 相机恰在锚点：法向不可求
+            xy = project_marker((p.x, p.y, p.z), tuple(self.cam_pos), q,
+                                soup3D.proj_fov, self.view_rect())
+            if xy is None:
+                continue
+            # 菱形=绕视线轴的正交四边形（circle_points segs=4）
+            axis = glm.normalize(self.cam_pos - p)
+            pts = circle_points(p, axis, self._handle_radius(p), segs=4)
+            hot = i == hov
+            col = tuple(min(1.0, c * 0.45 + 0.62)
+                        for c in HANDLE_COL[:3]) + (1.0,) if hot else HANDLE_COL
+            tgt = h_hot if hot else h_norm
+            for a_, b_ in zip(pts, pts[1:]):
+                tgt += (a_.x, a_.y, a_.z, *col, b_.x, b_.y, b_.z, *col)
+        if self._lines is not None:
+            if h_norm:
+                self._lines.draw(h_norm, view, proj, width=u(2), depth=False)
+            if h_hot:
+                self._lines.draw(h_hot, view, proj, width=u(3.5),
+                                 depth=False)
         # 5) 变换手柄（Task 12 接线）
         self._gizmo_draw(view, proj)
 
@@ -481,7 +508,7 @@ class TrackEditorScreen(Screen):
         return (c.x, c.y, c.z)
 
     def group_move(self, gid, delta) -> None:
-        """整组平移（面板组级位置编辑用）；组锚点同步"""
+        """整组平移（面板组级位置编辑用）；组锚点随平移同步"""
         d = glm.vec3(*delta)
         for o in self.group_members(gid):
             p = glm.vec3(*o.pos) + d
@@ -489,35 +516,38 @@ class TrackEditorScreen(Screen):
             self.apply_transform(o)
         g = self._group(gid)
         if g is not None:
-            g.pos = self.group_centroid(gid)
+            p = glm.vec3(*g.pos) + d
+            g.pos = (p.x, p.y, p.z)
 
     def group_rotate(self, gid, q_rel) -> None:
-        """整组绕质心旋转 q_rel：成员 pos/toward 同步，组朝向一并更新
-        （组的共用局部坐标系随之转动），锚点保持=质心"""
-        c = glm.vec3(*self.group_centroid(gid))
+        """整组绕组锚点（脚本原点世界位置）旋转 q_rel：成员 pos/toward
+        同步，组朝向一并更新（组的共用局部坐标系随之转动）；锚点是刚体
+        上的定点，旋转不改变其世界位置"""
+        a = glm.vec3(*self._group(gid).pos) if self._group(gid) \
+            else glm.vec3(*self.group_centroid(gid))
         for o in self.group_members(gid):
             o.toward = _qmul_tuple(q_rel, tuple(o.toward))
-            p = c + q_rel * (glm.vec3(*o.pos) - c)
+            p = a + q_rel * (glm.vec3(*o.pos) - a)
             o.pos = (p.x, p.y, p.z)
             self.apply_transform(o)
         g = self._group(gid)
         if g is not None:
             g.toward = _qmul_tuple(q_rel, tuple(g.toward))
-            g.pos = self.group_centroid(gid)
 
     def group_scale(self, gid, f: float) -> None:
-        """整组等比缩放：size 全分量 ×f、位置绕组质心缩放（单轴缩放对
-        生成器组无效——组只能整体缩放）；组累计缩放因子同步"""
-        c = glm.vec3(*self.group_centroid(gid))
+        """整组等比缩放：size 全分量 ×f、位置绕组锚点（脚本原点世界
+        位置）缩放（单轴缩放对生成器组无效——组只能整体缩放）；组累计
+        缩放因子同步，锚点位置不变"""
+        g = self._group(gid)
+        a = glm.vec3(*g.pos) if g is not None \
+            else glm.vec3(*self.group_centroid(gid))
         for o in self.group_members(gid):
             o.size = tuple(max(0.05, v * f) for v in o.size)
-            p = c + (glm.vec3(*o.pos) - c) * f
+            p = a + (glm.vec3(*o.pos) - a) * f
             o.pos = (p.x, p.y, p.z)
             self.apply_transform(o)
-        g = self._group(gid)
         if g is not None:
             g.scale = max(0.05, g.scale * f)
-            g.pos = self.group_centroid(gid)
 
     def select_only(self, uid):
         self.selection = self._expand_uid(uid)
@@ -534,6 +564,83 @@ class TrackEditorScreen(Screen):
 
     def clear_selection(self):
         self.selection.clear()
+
+    # ---- 创建手柄（生成器产物携带的再生成入口）----
+    def _selected_handles(self) -> list:
+        """选中集合内的创建手柄 [(载体物件, 手柄dict, 父组 GenGroup)]。
+        组是原子选择单位（命中任一成员＝整组），故选中含手柄载体的组
+        即显示该组全部手柄；手柄无组元数据不可换算，跳过。"""
+        out = []
+        for o in self.proj.models + self.proj.checkpoints:
+            if o.uid in self.selection and getattr(o, "gid", None) \
+                    is not None and o.handles:
+                g = self._group(o.gid)
+                if g is not None:
+                    out += [(o, h, g) for h in o.handles]
+        return out
+
+    def _handle_world(self, g, h):
+        """手柄局部数据 × 父组元数据 → 世界 (pos vec3, toward, scale)
+        （与 _apply_gmeta 同式：world = g.pos + q·(h.pos·g.scale)——
+        父组的旋转/缩放/平移自动传导到新生成器落点）"""
+        q = glm.quat(*g.toward)
+        p = glm.vec3(*g.pos) + q * (glm.vec3(*h["pos"]) * g.scale)
+        return p, _qmul_tuple(q, tuple(h["toward"])), g.scale * h["scale"]
+
+    def _handle_marker_world(self, g, h):
+        """手柄标记（兼点击命中点）的世界位置：display 字段（同局部系）
+        优先，缺省回落 pos（生成锚点）——显示位置与生成位置分离"""
+        local = h.get("display", h["pos"])
+        q = glm.quat(*g.toward)
+        return glm.vec3(*g.pos) + q * (glm.vec3(*local) * g.scale)
+
+    def _handle_radius(self, anchor) -> float:
+        """手柄标记世界半径：恒定屏幕像素（HANDLE_PX）换算（同 _gizmo_len）"""
+        dist = glm.distance(self.cam_pos, anchor)
+        return dist * math.tan(math.radians(soup3D.proj_fov / 2)) \
+            * (u(HANDLE_PX) / self.view_rect()[3]) * 2.0
+
+    def _handle_hit(self, pos, tol: float):
+        """手柄屏幕命中：手柄世界锚点投影距鼠标 < tol 的最近一条
+        （锚点在机后/视锥外不参与）；返回 (载体, 手柄, 父组) 或 None"""
+        best, best_d = None, tol
+        for carrier, h, g in self._selected_handles():
+            p = self._handle_marker_world(g, h)
+            xy = project_marker((p.x, p.y, p.z), tuple(self.cam_pos),
+                                self.cam_quat_now(), soup3D.proj_fov,
+                                self.view_rect())
+            if xy is None:
+                continue
+            d = math.hypot(pos[0] - xy[0], pos[1] - xy[1])
+            if d < best_d:
+                best, best_d = (carrier, h, g), d
+        return best
+
+    def _handle_hover(self) -> "int | None":
+        """鼠标悬停的手柄序号（与点击同一判定 u(10)）：选中非空、非
+        拖拽、鼠标不在 UI 上时才判定；用于绘制高亮"""
+        if not self.selection or self._drag is not None:
+            return None
+        if imgui.get_io().want_capture_mouse:
+            return None
+        hit = self._handle_hit(pygame.mouse.get_pos(), u(10))
+        if hit is None:
+            return None
+        hs = self._selected_handles()
+        return hs.index(hit) if hit in hs else None
+
+    def _handle_click(self, pos):
+        """左键命中创建手柄：启动手柄调参会话（浮窗预填手柄参数，初始
+        组变换=手柄世界换算）。命中返回 (载体, 手柄)，未命中 None。
+        在 _on_left_down 中先于 gizmo 判定——小目标优先，防误触手柄轴。"""
+        hit = self._handle_hit(pos, u(10))
+        if hit is None:
+            return None
+        _, h, g = hit
+        err = self.start_gen_op_handle(g.gid, h)
+        if err is not None:
+            self.dialog = ("error", {"msg": err})
+        return hit[:2]
 
     # ---- 增删 ----
     def add_object(self, kind, type_id, pos):
@@ -647,10 +754,10 @@ class TrackEditorScreen(Screen):
 
     # ---- 生成器实时调参（Blender 式操作面板）----
     def start_gen_op(self, gen_id, anchor):
-        """视口点击落点后启动生成器调参会话：默认参数先出一版（产物 pos
-        质心 XZ 对齐落点），左下角浮窗（editor_ui.draw_gen_op_panel）随调
-        随重生成；返回错误字符串（成功 None）。会话期间的改动不入撤销栈，
-        结束时（close_gen_op）并成一个撤销单元。"""
+        """视口点击落点后启动生成器调参会话：默认参数先出一版（产物
+        脚本原点 (0,0,0) 对齐落点），左下角浮窗（editor_ui.draw_gen_op_panel）
+        随调随重生成；返回错误字符串（成功 None）。会话期间的改动不入
+        撤销栈，结束时（close_gen_op）并成一个撤销单元。"""
         self.close_gen_op()              # 新操作：先收口进行中的会话
         gd = next((g for g in self.asset_gens if g.id == gen_id), None)
         if gd is None:
@@ -663,11 +770,42 @@ class TrackEditorScreen(Screen):
             self.gen_op = None           # 首次生成就失败：不留会话
         return err
 
+    def _migrate_group_anchor(self, grp, gd) -> None:
+        """旧档锚点迁移：GenGroup.pos 旧语义=成员质心，新语义=生成器
+        脚本局部原点的世界位置。以组参数跑一次生成器：现摆位若已匹配
+        新语义（world = pos + q·(local·scale)）则不动；否则按旧语义
+        公式（world = pos + q·((local−c)·scale)，c=原始产物质心）把
+        锚点校正为等价的脚本原点位置（与现摆位逐点一致）。编辑会话
+        开启时触发一次，保存后即固化新语义。"""
+        values = default_params(gd)
+        values.update(grp.params)
+        try:
+            out = run_generator(gd, values)
+            locals_ = out["models"] + out["checkpoint"]
+        except GeneratorError:
+            return                       # 生成器不可用：维持原锚点
+        ms = self.group_members(grp.gid)
+        if not locals_ or len(locals_) != len(ms):
+            return                       # 成员对不上（手改/半删）：不动
+        q = glm.quat(*grp.toward)
+        a = glm.vec3(*grp.pos)
+        s = grp.scale
+        want = sorted(tuple(round(v, 4) for v in
+                            a + q * (glm.vec3(*o.pos) * s)) for o in locals_)
+        got = sorted(tuple(round(v, 4) for v in o.pos) for o in ms)
+        if want == got:
+            return                       # 已是新语义
+        c = sum((glm.vec3(*o.pos) for o in locals_), glm.vec3(0.0)) \
+            / len(locals_)
+        a = a - q * (c * s)              # 旧语义锚点 → 等价脚本原点位置
+        grp.pos = (a.x, a.y, a.z)
+
     def start_gen_op_edit(self, gid):
         """编辑既有组参数的调参会话（用户裁定：与新建同款左下角浮窗，
         不再走中间大弹窗）：以组当前参数预填、不立即重生成（产物已在），
         改参才重生成；重生成保留整组变换——会话启动时捕获组元数据
-        gmeta=(pos, toward, scale)。返回错误字符串（成功 None）。"""
+        gmeta=(pos, toward, scale)，pos=脚本原点锚点（旧档先迁移）。
+        返回错误字符串（成功 None）。"""
         self.close_gen_op()              # 新操作：先收口进行中的会话
         grp = self._group(gid)
         if grp is None:
@@ -675,6 +813,7 @@ class TrackEditorScreen(Screen):
         gd = next((g for g in self.asset_gens if g.id == grp.id), None)
         if gd is None:
             return f"生成器不存在: {grp.id}"
+        self._migrate_group_anchor(grp, gd)
         values = default_params(gd)      # 默认参数垫底（存档缺 key 容错）
         values.update(grp.params)
         self.gen_op = {"gen": gd, "gid": gid, "anchor": None, "values": values,
@@ -683,12 +822,37 @@ class TrackEditorScreen(Screen):
                        "before": project_state(self.proj), "err": None}
         return None
 
+    def start_gen_op_handle(self, parent_gid, handle):
+        """点击创建手柄启动调参会话（同款左下角浮窗）：参数=手柄记录值
+        垫底默认值；新生成器组的初始变换=手柄局部数据经父组元数据烘焙
+        （父组的旋转/缩放/平移自动传导）。会话内重生成保留该初始变换，
+        close_gen_op 收口一个撤销单元。返回错误字符串（成功 None）。"""
+        self.close_gen_op()              # 新操作：先收口进行中的会话
+        gd = next((g for g in self.asset_gens if g.id == handle["gen"]), None)
+        if gd is None:
+            return f"手柄引用的生成器不存在: {handle['gen']}"
+        pg = self._group(parent_gid)
+        if pg is None:
+            return f"父组不存在: {parent_gid}"
+        p, toward, scale = self._handle_world(pg, handle)
+        values = default_params(gd)      # 默认参数垫底（手柄缺 key 容错）
+        values.update(handle.get("params", {}))
+        self.gen_op = {"gen": gd, "gid": None, "anchor": None,
+                       "values": values,
+                       "gmeta": ((p.x, p.y, p.z), toward, scale),
+                       "handle": True,
+                       "before": project_state(self.proj), "err": None}
+        err = self.regen_gen_op()
+        if err is not None:
+            self.gen_op = None           # 首次生成就失败：不留会话
+        return err
+
     def regen_gen_op(self):
         """调参会话重生成：整组替换旧成员（不动撤销栈——整段会话归
         close_gen_op 收口）。失败保留上一版产物并记 op["err"]（浮窗内
-        提示），返回错误字符串（成功 None）。编辑会话（有 gmeta）时新
-        产物施加组变换（缩放/旋转/位置全保留）；新建会话维持 XZ 落点
-        对齐。"""
+        提示），返回错误字符串（成功 None）。产物以脚本原点 (0,0,0)
+        对齐组锚点（编辑会话=GenGroup.pos，保留整组缩放/旋转/位置；
+        新建会话=视口落点），不重算质心——调参增删构件生成帧不动。"""
         op = self.gen_op
         if op is None:
             return None
@@ -707,18 +871,25 @@ class TrackEditorScreen(Screen):
         op["gid"] = gid
         gmeta = op.get("gmeta")
         if gmeta is not None:
-            # 编辑会话：整组变换保留——质心对齐锚点，再旋转/等比
+            # 编辑会话：整组变换保留（锚点=脚本原点世界位置，gmeta 捕获）
             _apply_gmeta(objs, *gmeta)
         else:
-            # 新建：落点对齐（仅 XZ）——Y 是脚本给出的高度（门高等），
-            # 若连 Y 一并按质心拉平会把结构埋进地里
-            dx = op["anchor"][0] - sum(o.pos[0] for o in objs) / len(objs)
-            dz = op["anchor"][2] - sum(o.pos[2] for o in objs) / len(objs)
+            # 新建：脚本原点 (0,0,0) 直接对齐落点（会话内落点不变）
+            ax, ay, az = op["anchor"]
             for o in objs:
-                o.pos = (o.pos[0] + dx, o.pos[1], o.pos[2] + dz)
+                o.pos = (o.pos[0] + ax, o.pos[1] + ay, o.pos[2] + az)
         for o in objs:
             o.uid = next(self._uid_seq)
             o.gid = gid
+        # 创建手柄挂载：carrier=本输出物件列表（models+checkpoint 合并序）
+        # 中的序号，默认 0；越界/非法丢弃并告警。局部数据原样留在脚本
+        # 局部系——世界换算延迟到显示/点击时（组变换自动传导）
+        for h in out.get("handles", []):
+            i = h.pop("carrier", 0)
+            if isinstance(i, int) and 0 <= i < len(objs):
+                objs[i].handles.append(h)
+            else:
+                log.warning("editor: 创建手柄 carrier 越界，丢弃: %r", h)
         # 整组替换 + 登记/更新参数组（中途保存也一致）
         self.proj.models = [m for m in self.proj.models if m.gid != gid] \
             + models
@@ -730,11 +901,15 @@ class TrackEditorScreen(Screen):
             grp.params = dict(op["values"])
             # toward/scale 不动（编辑会话保留变换；新建会话恒默认值）
         else:
-            self.proj.generators.append(GenGroup(gid=gid, id=op["gen"].id,
-                                                 params=dict(op["values"])))
+            gg = GenGroup(gid=gid, id=op["gen"].id, params=dict(op["values"]))
+            if gmeta is not None:
+                # 手柄新建会话：初始组变换=手柄世界换算（落点会话 gmeta
+                # 恒 None 走 anchor 分支；编辑会话组已存在不至此）
+                gg.pos, gg.toward, gg.scale = gmeta
+            self.proj.generators.append(gg)
         g = self._group(gid)
-        if g is not None:
-            g.pos = self.group_centroid(gid)   # 锚点=当前质心（防漂移）
+        if g is not None and gmeta is None:
+            g.pos = tuple(op["anchor"])   # 新建组：锚点=脚本原点落点位置
         self.rebuild_render_models()
         self.selection = {o.uid for o in objs}
         return None
@@ -800,7 +975,7 @@ class TrackEditorScreen(Screen):
                         gid_map[og] = f"g{next(self._uid_seq)}"
                         gc = copy.deepcopy(groups[og])
                         gc.gid = gid_map[og]
-                        # 组锚点随粘贴平移（与新成员质心一致）
+                        # 组锚点（脚本原点位置）随粘贴平移
                         gp = glm.vec3(*gc.pos) - glm.vec3(*anchor) + base
                         gc.pos = (gp.x, gp.y, gp.z)
                         self.proj.generators.append(gc)
@@ -977,6 +1152,8 @@ class TrackEditorScreen(Screen):
                 if not shift:
                     self.place = None    # Shift 按住 → 连续放置
             return
+        if self._handle_click(pos) is not None:    # 创建手柄优先于 gizmo
+            return
         if self._gizmo_pick(pos) is not None:      # 手柄优先于框选/拾取
             return
         self._drag = ("box", pos)        # 待定：抬键时判点击/框选
@@ -1063,15 +1240,29 @@ class TrackEditorScreen(Screen):
         return [o for o in self.proj.models + self.proj.checkpoints
                 + self.proj.references if o.uid in self.selection]
 
+    def _single_group_anchor(self):
+        """选中恰为一个生成器组（全部可变换成员同 gid）时返回组锚点
+        （脚本原点世界位置）——旋转/缩放绕脚本原点；其余情形 None。"""
+        sel = self._selected_transformables()
+        gids = {getattr(o, "gid", None) for o in sel}
+        if len(gids) == 1 and next(iter(gids)) is not None:
+            g = self._group(gids.pop())
+            if g is not None:
+                return glm.vec3(*g.pos)
+        return None
+
     def _gizmo_frames(self):
         """手柄框架列表 [(anchor, {轴名: 世界方向 vec3})]：global＝选中
-        中心一套世界轴；local＝每个可变换物件各一套自身朝向轴（多选各画
+        中心一套世界轴（选中恰为一个生成器组时锚点=组锚点，即脚本原点
+        世界位置）；local＝每个可变换物件各一套自身朝向轴（多选各画
         各的，对应「一拖各自朝向」语义）；生成器组成员共享一套组朝向轴
-        （锚点=组质心，用户裁定：所有生成物体共用一套局部坐标系）；无可
-        变换物件（仅选中起飞标记）时局部退回中心世界轴。"""
+        （锚点=组锚点，用户裁定：所有生成物体共用一套局部坐标系且绕
+        脚本原点变换）；无可变换物件（仅选中起飞标记）时局部退回中心
+        世界轴。"""
         world = {k: glm.vec3(*v) for k, v in self.GIZMO_AXES.items()}
         if self.gizmo_space != "local":
-            return [(self._gizmo_anchor(), world)]
+            ga = self._single_group_anchor()
+            return [(ga if ga is not None else self._gizmo_anchor(), world)]
         sel = self._selected_transformables()
         frames = []
         seen_gids = set()
@@ -1084,12 +1275,9 @@ class TrackEditorScreen(Screen):
                                            else tuple(o.toward))))
             elif gid not in seen_gids:
                 seen_gids.add(gid)
-                members = [x for x in sel if getattr(x, "gid", None) == gid]
-                acc = glm.vec3(0.0)
-                for x in members:
-                    acc += glm.vec3(*x.pos)
                 g = self._group(gid)
-                frames.append((acc / len(members),
+                frames.append((glm.vec3(*g.pos) if g is not None
+                               else self._gizmo_anchor(),
                                orient_axes(tuple(g.toward) if g is not None
                                            else (1.0, 0.0, 0.0, 0.0))))
         return frames if frames else [(self._gizmo_anchor(), world)]
@@ -1263,7 +1451,8 @@ class TrackEditorScreen(Screen):
             for gid in st["g0"]:             # 组锚点跟随（重生成保留位置）
                 g = self._group(gid)
                 if g is not None:
-                    g.pos = self.group_centroid(gid)
+                    p = glm.vec3(*st["g0"][gid][0]) + delta
+                    g.pos = (p.x, p.y, p.z)
         elif self.gizmo == "rotate":
             anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
                                        tuple(self.cam_pos),
@@ -1322,13 +1511,14 @@ class TrackEditorScreen(Screen):
                                      - anchor))
                 self.apply_transform(o)
             # 组朝向/锚点同步更新（从 g0 绝对重算——组的共用局部坐标系
-            # 随转；锚点重算质心，公转绕的锚点未必是组质心）
+            # 随转；锚点是脚本原点这一刚体定点，随公转同变换）
             qd = glm.angleAxis(glm.radians(deg), glm.normalize(axis))
             for gid, meta in st["g0"].items():
                 g = self._group(gid)
                 if g is not None:
                     g.toward = _qmul_tuple(qd, meta[1])
-                    g.pos = self.group_centroid(gid)
+                    p = anchor + qd * (glm.vec3(*meta[0]) - anchor)
+                    g.pos = (p.x, p.y, p.z)
             # 起飞标记旋转只取 yaw 分量（x/z 轴旋转对 yaw 无意义，忽略）；
             # 从 tk0 绝对重算（简报原样加在当前值上，多次 motion 会累加漂移）
             if TAKEOFF_UID in self.selection and axis_name == "y":
@@ -1367,7 +1557,8 @@ class TrackEditorScreen(Screen):
                     g = self._group(gid)
                     if g is not None:
                         g.scale = max(0.05, meta[2] * f)
-                        g.pos = self.group_centroid(gid)
+                        p = anchor + (glm.vec3(*meta[0]) - anchor) * f
+                        g.pos = (p.x, p.y, p.z)
                 if TAKEOFF_UID in self.selection:   # 起飞位姿：仅位置缩放
                     tp = anchor + (glm.vec3(*st["tk0"][:3]) - anchor) * f
                     self.proj.takeoff = (tp.x, tp.y, tp.z, st["tk0"][3])
@@ -1407,7 +1598,8 @@ class TrackEditorScreen(Screen):
                 g = self._group(gid)
                 if g is not None:
                     g.scale = max(0.05, meta[2] * f)
-                    g.pos = self.group_centroid(gid)
+                    p = anchor + (glm.vec3(*meta[0]) - anchor) * f
+                    g.pos = (p.x, p.y, p.z)
 
     def _move_takeoff(self, st, delta):
         """选中含起飞标记时，移动同步 takeoff（从 tk0 绝对重算；旋转仅取

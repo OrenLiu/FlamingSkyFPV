@@ -289,24 +289,24 @@ def _grp_before(ed, gid) -> None:
 
 def _draw_group_panel(ed, gid, objs):
     """选中一个生成器组的面板：件数 + 生成器卡片（改参重生成入口）+
-    组级变换（位置=质心 / 姿态=组朝向 / 整体缩放=组累计因子——单轴对组
-    无效）。三控件均经 group_move/rotate/scale 辅助，组元数据全程同步
-    （编辑重生成保留变换）。"""
+    组级变换（位置=组锚点（脚本原点世界位置）/ 姿态=组朝向 / 整体缩放=
+    组累计因子——单轴对组无效）。三控件均经 group_move/rotate/scale
+    辅助，组元数据全程同步（编辑重生成保留变换）。"""
     grp = next((g for g in ed.proj.generators if g.gid == gid), None)
     imgui.text(f"生成器组：{len(objs)} 件")
     _draw_generator_card(ed, objs[0])
     if grp is None:
         return
     key = ("grp", gid)
-    # 位置：显示组质心，增量平移（改多少挪多少，多控件可叠加）
-    c = ed.group_centroid(gid)
+    # 位置：显示组锚点（脚本原点世界位置），增量平移（改多少挪多少）
+    c = tuple(grp.pos)
     changed, v = imgui.input_float3("位置", *c, format="%.2f")
     if changed:
         _grp_before(ed, gid)
         ed.group_move(gid, (v[0] - c[0], v[1] - c[1], v[2] - c[2]))
     if imgui.is_item_deactivated_after_edit():
         ed.commit_group_edit(key)
-    # 姿态（欧拉度，与单件面板同款约定）：增量旋转绕质心，组朝向同步
+    # 姿态（欧拉度，与单件面板同款约定）：增量旋转绕组锚点，组朝向同步
     q = glm.quat(*grp.toward)
     e = glm.degrees(glm.eulerAngles(q))            # (pitch, yaw, roll)
     changed, ev = imgui.input_float3("姿态°", *e)
@@ -573,7 +573,9 @@ def _draw_gen_params(gd, values):
                         changed_any = True
         else:                                  # enum
             cur = values[p.key]
-            if imgui.begin_combo(p.label, str(cur)):
+            # 预览文本显示名称而非原始值；值不在 options（旧档）回退原值
+            shown = next((lb for v, lb in p.options if v == cur), str(cur))
+            if imgui.begin_combo(p.label, shown):
                 for val, label in p.options:
                     if imgui.selectable(label, val == cur)[0]:
                         values[p.key] = val
@@ -600,8 +602,11 @@ def draw_gen_op_panel(ed):
     imgui.begin("生成器调参##genop",
                 flags=imgui.WINDOW_NO_MOVE | imgui.WINDOW_NO_RESIZE
                 | imgui.WINDOW_NO_COLLAPSE)
-    if op.get("gmeta") is not None:         # 编辑既有组：不显示落点
-        imgui.text(f"{gd.name}（编辑组 {op['gid']}）")
+    if op.get("gmeta") is not None:         # 编辑既有组/手柄新建：不显示落点
+        if op.get("handle"):                # 创建手柄启动的新会话
+            imgui.text(f"{gd.name}（手柄新建）")
+        else:
+            imgui.text(f"{gd.name}（编辑组 {op['gid']}）")
     else:
         ax, _, az = op["anchor"]
         imgui.text(f"{gd.name}（落点 {ax:.1f}, {az:.1f}）")

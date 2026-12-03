@@ -15,14 +15,29 @@
   color   [r,g,b] 0.0-1.0 浮点   色板              [0.2, 0.5, 1.0]   —
   text    字符串                 文本框            "文字"             —
   file    文件路径字符串         文本框+浏览按钮   "/path/to/file"   —
-enum 的 options 为 [["值", "显示名"], …]；min/max/step 仅数值类型生效。"""
+enum 的 options 为 [["值", "显示名"], …]；min/max/step 仅数值类型生效。
+
+创建手柄（handles，可选输出键）：generate 返回 dict 可带 "handles" 列表，
+每条 = 新生成器的「再生成入口」，字段：
+  gen     目标生成器 id（必填）
+  params  目标生成器参数 dict（可省略＝用其默认参数）
+  pos     新生成器脚本原点在本生成器脚本局部系中的位置 (x,y,z)（必填）
+  toward  相对本生成器组的朝向 (w,x,y,z)（默认单位四元数）
+  scale   相对本生成器组的缩放因子（默认 1.0，须为正）
+  carrier 挂载载体在本输出物件列表（models+checkpoint 合并序）中的
+          序号（默认 0）；编辑器选中载体所在组时显示手柄，点击即按
+          世界换算（父组 pos/toward/scale ∘ 手柄局部数据）新建生成器。
+  display 标记显示位置 (x,y,z)，同局部系（可省略＝回落 pos）——显示
+          位置与生成锚点分离：标记画在 display，点击仍在 pos 建组。
+手柄数据留在脚本局部系——父组的旋转/缩放/平移自动传导至新生成器。"""
 import importlib.util
 import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from project_store import parse_model_entry, parse_checkpoint_entry
+from project_store import (parse_model_entry, parse_checkpoint_entry,
+                           parse_handle_entry)
 
 log = logging.getLogger(__name__)
 
@@ -120,8 +135,10 @@ def _load_module(gen_py: Path):
 
 def run_generator(gdef: GeneratorDef, params: dict,
                   root="barrier/generators") -> dict:
-    """执行生成器；返回 ModelObj/CheckpointObj 列表（gid 未填，由调用方
-    统一分配）。任何脚本异常/返回非法都转 GeneratorError（调用方回滚）。"""
+    """执行生成器；返回 models/checkpoint（ModelObj/CheckpointObj 列表，
+    gid 未填由调用方统一分配）与 handles（创建手柄 dict 列表，见模块
+    docstring 契约）。任何脚本异常/返回非法都转 GeneratorError（调用方
+    回滚）。"""
     try:
         mod = _load_module(Path(root) / gdef.id / "gen.py")
     except Exception as e:
@@ -134,10 +151,13 @@ def run_generator(gdef: GeneratorDef, params: dict,
         models = [parse_model_entry(e) for e in list(out.get("models", []))]
         cps = [parse_checkpoint_entry(e)
                for e in list(out.get("checkpoint", []))]
+        handles = [parse_handle_entry(h) for h in list(out.get("handles", []))]
     except GeneratorError:
         raise
+    except ValueError as e:
+        raise GeneratorError(f"生成器输出非法: {e}") from e
     except Exception as e:
         raise GeneratorError(f"生成器执行失败: {e}") from e
     for o in models + cps:
         o.gid = None
-    return {"models": models, "checkpoint": cps}
+    return {"models": models, "checkpoint": cps, "handles": handles}

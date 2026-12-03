@@ -18,7 +18,9 @@ class GenGroup:
     """生成器组：gid=组标识（工程内唯一），id=barrier/generators 下生成器。
     组变换元数据（编辑重生成时保留整组缩放/旋转/位置）：
     toward=组朝向 (w,x,y,z)（共用局部坐标系基准，整组旋转时同步更新）；
-    pos=组锚点（质心）；scale=组累计缩放因子。旧档缺字段均回退默认。"""
+    pos=组锚点（生成器脚本局部系原点 (0,0,0) 的世界位置——非质心，调参
+    增删构件时锚点不动）；scale=组累计缩放因子。旧档缺字段均回退默认
+    （旧档 pos=质心语义，编辑会话开启时自动迁移）。"""
     gid: str
     id: str
     params: dict = field(default_factory=dict)
@@ -36,6 +38,7 @@ class ModelObj:
     texture: dict = field(default_factory=dict)  # {选项名: [r,g,b]|文件名}
     gid: str = None
     uid: int = None
+    handles: list = field(default_factory=list)  # 创建手柄（见 parse_handle_entry）
 
 
 @dataclass
@@ -46,6 +49,7 @@ class CheckpointObj:
     size: tuple = (1.0, 1.0)                  # shape 的 x/y 倍数（2 分量）
     gid: str = None
     uid: int = None
+    handles: list = field(default_factory=list)  # 创建手柄（同上）
 
 
 @dataclass
@@ -91,7 +95,37 @@ def parse_model_entry(e: dict) -> ModelObj:
                     pos=_vec(e["pos"], 3, "pos") if "pos" in e else (0.0,) * 3,
                     toward=_vec(e.get("toward", (1, 0, 0, 0)), 4, "toward"),
                     size=_vec(e.get("size", (1, 1, 1)), 3, "size"),
-                    texture=tex, gid=e.get("gid"))
+                    texture=tex, gid=e.get("gid"),
+                    handles=[parse_handle_entry(h)
+                             for h in e.get("handles", [])])
+
+
+def parse_handle_entry(e: dict) -> dict:
+    """dict → 创建手柄（归一化 dict：gen/params/pos/toward/scale[/carrier]）；
+    生成器输出与工程 config 共用入口；非法抛 ValueError。
+    手柄=生成器产物携带的「再生成入口」：记录新生成器的 id、参数与其在
+    【所属生成器组脚本局部系】下的位置/朝向/缩放——世界换算由编辑器经
+    组元数据（GenGroup pos/toward/scale）烘焙，父组的旋转/缩放/平移
+    自动传导到新生成器落点。carrier=挂载载体在生成器输出物件列表
+    （models+checkpoint 合并序）中的序号，仅生成器输出侧有意义，
+    挂载到物件时剥除、不序列化。"""
+    if not isinstance(e, dict) or not str(e.get("gen", "")):
+        raise ValueError(f"创建手柄缺 gen: {e!r}")
+    if "pos" not in e:
+        raise ValueError(f"创建手柄缺 pos: {e!r}")
+    sc = float(e.get("scale", 1.0))
+    if sc <= 0.0:
+        raise ValueError(f"创建手柄 scale 须为正数: {sc}")
+    h = {"gen": str(e["gen"]), "params": dict(e.get("params", {})),
+         "pos": _vec(e["pos"], 3, "手柄 pos"),
+         "toward": _vec(e.get("toward", (1, 0, 0, 0)), 4, "手柄 toward"),
+         "scale": sc}
+    if "display" in e:
+        # 标记显示位置（同局部系；缺省回落 pos=生成锚点）
+        h["display"] = _vec(e["display"], 3, "手柄 display")
+    if "carrier" in e:
+        h["carrier"] = int(e["carrier"])
+    return h
 
 
 def parse_checkpoint_entry(e: dict) -> CheckpointObj:
@@ -101,7 +135,9 @@ def parse_checkpoint_entry(e: dict) -> CheckpointObj:
                          pos=_vec(e["pos"], 3, "pos") if "pos" in e else (0.0,) * 3,
                          toward=_vec(e.get("toward", (1, 0, 0, 0)), 4, "toward"),
                          size=_vec(e.get("size", (1, 1)), 2, "size"),
-                         gid=e.get("gid"))
+                         gid=e.get("gid"),
+                         handles=[parse_handle_entry(h)
+                                  for h in e.get("handles", [])])
 
 
 def _parse_reference(e: dict) -> ReferenceObj:
@@ -115,6 +151,17 @@ def _parse_reference(e: dict) -> ReferenceObj:
                         top=bool(e.get("top", True)))
 
 
+def _handle_entries(obj) -> list:
+    """物件上的创建手柄 → 可序列化 dict 列表（tuple → list，剥 carrier）"""
+    out = []
+    for h in obj.handles:
+        e = {**h, "pos": list(h["pos"]), "toward": list(h["toward"])}
+        if "display" in h:
+            e["display"] = list(h["display"])
+        out.append(e)
+    return out
+
+
 def model_entry(m: ModelObj) -> dict:
     e = {"type": m.type, "pos": list(m.pos), "toward": list(m.toward),
          "size": list(m.size)}
@@ -122,6 +169,8 @@ def model_entry(m: ModelObj) -> dict:
         e["texture"] = m.texture
     if m.gid is not None:
         e["gid"] = m.gid
+    if m.handles:
+        e["handles"] = _handle_entries(m)
     return e
 
 
@@ -130,6 +179,8 @@ def checkpoint_entry(c: CheckpointObj) -> dict:
          "size": list(c.size)}
     if c.gid is not None:
         e["gid"] = c.gid
+    if c.handles:
+        e["handles"] = _handle_entries(c)
     return e
 
 
@@ -278,6 +329,7 @@ def export_track(proj, track_id, track_root="track", barrier_root="barrier",
             "checkpoint": [checkpoint_entry(c) for c in proj.checkpoints]}
     for e in data["models"] + data["checkpoint"]:
         e.pop("gid", None)                       # 剥离生成器归属
+        e.pop("handles", None)                   # 剥离创建手柄（编辑器专属）
     tex_files = sorted({v for m in proj.models for v in m.texture.values()
                         if isinstance(v, str)})
     tdir = Path(track_root)
