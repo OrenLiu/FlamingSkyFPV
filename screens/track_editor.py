@@ -1450,9 +1450,19 @@ class TrackEditorScreen(Screen):
                 *st["apply_axes"][TAKEOFF_UID][axis_name]) * delta)
             for gid in st["g0"]:             # 组锚点跟随（重生成保留位置）
                 g = self._group(gid)
-                if g is not None:
-                    p = glm.vec3(*st["g0"][gid][0]) + delta
-                    g.pos = (p.x, p.y, p.z)
+                if g is None:
+                    continue
+                # 锚点沿该组施加轴平移（与成员同式同轴：局部模式各组朝向
+                # 不同，不能用框架轴；vec3+标量会广播污染非拖拽轴分量——
+                # 手柄标记由 GenGroup.pos 换算，会随锚点相对组漂走）
+                axis_g = next(
+                    (st["apply_axes"][o.uid][axis_name] for o in objs
+                     if getattr(o, "gid", None) == gid
+                     and o.uid in st["apply_axes"]), None)
+                if axis_g is None:
+                    continue
+                p = glm.vec3(*st["g0"][gid][0]) + glm.vec3(*axis_g) * delta
+                g.pos = (p.x, p.y, p.z)
         elif self.gizmo == "rotate":
             anchor_xy = project_marker((anchor.x, anchor.y, anchor.z),
                                        tuple(self.cam_pos),
