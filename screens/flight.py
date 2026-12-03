@@ -25,7 +25,7 @@ import bootstrap
 from osd_font import (parse_mcm, bake_atlas, free_atlas,
                       MAX7456_FORMAT, ATLAS_COLS)
 from ui_scale import u
-from static_render import render_static
+from static_render import merge_static, render_static
 
 log = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ class FlightScreen(Screen):
         self._tracks = []             # 竞速：当前场景的赛道列表
         self._track = None            # TrackInfo
         self._laps_input = 3          # 圈数输入框值（1~99）
-        self._barriers = []           # 障碍物 soup3D.Model（render_scene 直渲）
+        self._barriers = []           # 障碍物合并 Model（merge_static 烘焙，单模型直渲）
         self._race = None             # RaceState（Task 8 接线）
         self._beeps = None            # BeepPlayer（_load_track 懒建）
         self._dq_t0 = None            # 判罚红条起始仿真时刻（None=无判罚）
@@ -412,37 +412,61 @@ class FlightScreen(Screen):
 
         材质替换：open_mtl(data_only=True) → apply_texture_replacement
         （holder 选项名匹配 track texture）→ Data 传 open_obj（每次独立
-        材质实例，引擎 API 事实见计划 Global Constraints）。"""
+        材质实例，引擎 API 事实见计划 Global Constraints）。
+
+        渲染合并（物件无阴影/帧数下降双问题修复）：同 (obj, holder,
+        texture) 的物件共享一次开档（一次 OBJ 解析 + 一套表面实例），
+        全部实例经 merge_static 烘焙进单 Model——物件在飞行中恒静态，
+        顶点按 T·R·S 预变换，逐材质一次绘制调用；scene_faces() 把合并
+        模型交给画质包阴影/粗糙度通道（此前只反射 _model，物件不投影
+        且不进 SSR 掩膜）。物理碰撞体不变（仍逐物件加载）。"""
         t = self._track
-        barriers = []
+        bases = {}                       # 分组键 → 基模型（共享表面）
+        instances = []                   # (基模型, pos, quat, size)
         for m in t.models:
-            mtl_path = Path(m.obj_path).with_suffix(".mtl")
-            mtl_data = None
-            if mtl_path.exists():
-                mtl_data = soup3D.open_mtl(str(mtl_path), data_only=True)
-                if m.texture:
-                    apply_texture_replacement(mtl_data, m.holder, m.texture,
-                                              t.dir)
-            model = soup3D.open_obj(m.obj_path, mtl_data,
-                                    surface=self.app.preset.surface_class)
-            model.goto(*m.pos_r)
-            model.turn_quat(tuple(m.quat_r))
-            model.size(*m.size)
-            barriers.append(model)
-            # 画质包 post_load 钩子与场景模型同权（spec 4.4）
-            if self.app.preset.post_load is not None:
-                self.app.preset.post_load(
-                    model, str(mtl_path) if mtl_path.exists() else None)
+            key = (m.obj_path,
+                   tuple(sorted(m.holder.items())),
+                   tuple(sorted((k, repr(v))
+                                for k, v in (m.texture or {}).items())))
+            base = bases.get(key)
+            if base is None:
+                mtl_path = Path(m.obj_path).with_suffix(".mtl")
+                mtl_data = None
+                if mtl_path.exists():
+                    mtl_data = soup3D.open_mtl(str(mtl_path), data_only=True)
+                    if m.texture:
+                        apply_texture_replacement(mtl_data, m.holder,
+                                                  m.texture, t.dir)
+                base = soup3D.open_obj(
+                    m.obj_path, mtl_data,
+                    surface=self.app.preset.surface_class)
+                # 画质包 post_load 钩子与场景模型同权（spec 4.4；表面级
+                # 注入，组内共享一次即覆盖全部实例）
+                if self.app.preset.post_load is not None:
+                    self.app.preset.post_load(
+                        base, str(mtl_path) if mtl_path.exists() else None)
+                bases[key] = base
+            instances.append((base, m.pos_r, m.quat_r, m.size))
             self._world.load_barrier_mesh(
                 m.obj_path, pos_render_to_bullet(m.pos_r),
                 quat_render_to_bullet(m.quat_r), m.size)
-        self._barriers = barriers
+        self._barriers = [merge_static(instances)] if instances else []
         self._world.reset(t.takeoff_pos_b,
                           _glm_to_bullet_quat(t.takeoff_quat_b))
         self._race = self._build_race_state()
         self._beeps = BeepPlayer()
         log.info("track loaded: %s (%d barriers, %d checkpoints, %d laps)",
                  t.name, len(t.models), len(t.checkpoints), self._laps_input)
+
+    def scene_faces(self):
+        """画质包 (model, face) 反射视图（SceneDrawer.faces 优先采用）：
+        场景模型 + 赛道物件合并模型——物件自此进阴影/粗糙度通道。"""
+        if self._model is None:
+            return []
+        out = [(self._model, f) for f in self._model.faces]
+        for bm in self._barriers:
+            out += [(bm, f) for f in bm.faces]
+        return out
 
     def _teardown_scene(self):
         if self._scene is not None:

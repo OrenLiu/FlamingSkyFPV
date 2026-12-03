@@ -35,9 +35,12 @@ def frame_preprocess() -> None:
 class SceneDrawer:
     """draw_scene 包装（spec 4.3/5.3）：包作者只读的 (model, face) 反射视图。
 
-    无参可调用（转调 draw_scene）；.faces 属性经 draw_scene.__self__._model
-    反射当前 screen 的模型（getattr(screen, "_model", None) → model.faces 或
-    空列表，映射为 (model, face) 对列表；同模型 faces 连续排列）。
+    无参可调用（转调 draw_scene）；.faces 属性反射当前 screen 的静态面：
+    screen 实现 scene_faces() 时优先采用（飞行页=场景模型+赛道物件合并
+    模型、编辑器页=场景模型+物件实例——物件曾因本属性只认 _model 而不进
+    阴影/粗糙度通道，编辑器页更是全程无阴影）；否则回落 _model 反射
+    （getattr(screen, "_model", None) → model.faces 或空列表，映射为
+    (model, face) 对列表；同模型 faces 连续排列）。
     """
 
     def __init__(self, draw_scene):
@@ -49,6 +52,9 @@ class SceneDrawer:
     @property
     def faces(self) -> list:
         screen = getattr(self._draw_scene, "__self__", None)
+        scene_faces = getattr(screen, "scene_faces", None)
+        if callable(scene_faces):
+            return scene_faces()
         model = getattr(screen, "_model", None)
         if model is None:
             return []

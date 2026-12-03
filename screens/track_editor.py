@@ -142,6 +142,13 @@ class TrackEditorScreen(Screen):
             tuple(sc.sky["sun_color"]))
         self._sun.turn_on()
         soup3D.light.ambient(*sc.sky["ambient"])
+        # 天空盒（flight._load_scene 同款）：编辑器此前无 _model 属性，
+        # SceneDrawer.faces 恒空 → 画质包 has_scene=False，天空/阴影/粗糙度
+        # 通道全程不生效；scene_faces 接通后一并补齐背景
+        renderer = getattr(self.app, "_frame_renderer", None)
+        if renderer is not None and hasattr(renderer, "set_sky"):
+            renderer.set_sky(sc.sky["sun_yaw"], sc.sky["sun_pitch"],
+                             sc.sky["sun_color"], sc.sky["panorama"] or None)
         self._tri = parse_obj_triangles(obj)   # 地面求交（未乘 scale，乘在调用侧）
         self._load_assets()
         self._lines = LinePainter()
@@ -389,6 +396,19 @@ class TrackEditorScreen(Screen):
                                         if m.uid in self._obj_models]
         render_static(models)
         self._render_overlays()
+
+    def scene_faces(self):
+        """画质包 (model, face) 反射视图（SceneDrawer.faces 优先采用）：
+        场景模型 + 物件实例——编辑器此前无 _model 属性，faces 恒空导致
+        阴影/粗糙度通道全程空转（编辑器视口无阴影的根因）。物件保持逐
+        实例 Model（交互变换 goto/turn/size 需独立矩阵，与飞行侧烘焙
+        合并不同）。"""
+        if self._scene_model is None:
+            return []
+        out = [(self._scene_model, f) for f in self._scene_model.faces]
+        for model in self._obj_models.values():
+            out += [(model, f) for f in model.faces]
+        return out
 
     def _render_overlays(self):
         """覆盖层：参考图 → 检查点轮廓 → 选中 OBB → 起飞标记 → 手柄。
