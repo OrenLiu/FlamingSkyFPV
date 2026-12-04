@@ -44,9 +44,15 @@ def draw_menu_bar(ed):
             if imgui.menu_item("另存为…")[0]:
                 ed.close_gen_op()      # 新操作：先收口实时调参会话
                 ed.dialog = ("save_as", {"name": ed.proj.name})
+            if imgui.menu_item("另存为(外部)…")[0]:
+                ed.close_gen_op()
+                ed.dialog = ("export_pak", {"mode": "project"})
             if imgui.menu_item("导出为赛道…")[0]:
                 ed.close_gen_op()
                 ed.dialog = ("export", {"name": ed.proj.name})
+            if imgui.menu_item("导出为赛道(外部)…")[0]:
+                ed.close_gen_op()
+                ed.dialog = ("export_pak", {"mode": "track"})
             imgui.separator()
             if imgui.menu_item("退出", None, False,
                                hasattr(ed, "request_quit"))[0]:
@@ -184,6 +190,48 @@ def system_open_dialog(title):
             parent=root, title=title,
             filetypes=[("图片", " ".join(_IMG_EXTS)),
                        ("所有文件", "*.*")])
+    finally:
+        root.attributes("-topmost", False)
+    return str(path) if path else None
+
+
+def _zenity_save_dialog(title, current=""):
+    """zenity 保存窗（--save）。返回路径；取消/出错返回 None（不区分）。"""
+    import shutil
+    import subprocess
+    if shutil.which("zenity") is None:
+        return None
+    cmd = ["zenity", "--file-selection", "--save", f"--title={title}",
+           "--file-filter=扩展包 | *.fspak", "--file-filter=所有文件 | *"]
+    if current:
+        cmd.append(f"--filename={current}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def system_save_dialog(title, current=""):
+    """系统原生保存窗（spec 2026-12-04-fspak-export 第 5 节）：zenity 优先
+    （--save），tkinter asksaveasfilename 回退。阻塞模态；取消返回 None。
+    Tk root 缓存复用（与 system_open_dialog 同一实例）。"""
+    path = _zenity_save_dialog(title, current)
+    if path is not None:
+        return path
+    import tkinter as tk
+    from tkinter import filedialog
+    if _TK["root"] is None:
+        _TK["root"] = tk.Tk()
+        _TK["root"].withdraw()
+    root = _TK["root"]
+    root.attributes("-topmost", True)
+    try:
+        path = filedialog.asksaveasfilename(
+            parent=root, title=title, defaultextension=".fspak",
+            filetypes=[("扩展包", "*.fspak"), ("所有文件", "*.*")])
     finally:
         root.attributes("-topmost", False)
     return str(path) if path else None
@@ -801,6 +849,71 @@ def draw_popups(ed):
                 ed.dialog = None
             if "error" in payload:
                 imgui.text(payload["error"])
+            imgui.end_popup()
+    elif kind == "export_pak":
+        title = ("另存为工程(外部)" if payload.get("mode") == "project"
+                 else "导出为赛道(外部)")
+        imgui.open_popup(title)
+        if imgui.begin_popup_modal(title,
+                                   flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+            # 参数一：文件名（完整路径）+ 浏览（系统保存窗，spec 第 5 节）
+            changed, nv = imgui.input_text(
+                "文件名", payload.setdefault("path", ""), 300)
+            if changed:
+                payload["path"] = nv
+            imgui.same_line()
+            if imgui.button("浏览…", u(80), u(0)):
+                picked = system_save_dialog(title, payload.get("path", ""))
+                if picked:
+                    payload["path"] = picked
+            # 参数二：打包物件（+ 子项打包生成器，仅工程模式渲染）
+            _, payload["objs"] = imgui.checkbox(
+                "打包物件", payload.get("objs", True))
+            if payload.get("mode") == "project":
+                imgui.indent()
+                if payload["objs"]:
+                    _, payload["gens"] = imgui.checkbox(
+                        "打包生成器", payload.get("gens", False))
+                else:
+                    # 父项关闭：置灰只读（不可交互满足「父开才可开」）
+                    imgui.push_style_color(imgui.COLOR_TEXT, 1, 1, 1, 0.4)
+                    imgui.text("打包生成器（需先开启打包物件）")
+                    imgui.pop_style_color(1)
+                imgui.unindent()
+            # 参数三：打包场景
+            _, payload["scene"] = imgui.checkbox(
+                "打包场景", payload.get("scene", True))
+            if not payload["scene"]:
+                imgui.text("未打包场景：安装方需本机已有该场景")
+            if not payload["objs"]:
+                imgui.text("未打包物件：安装方需本机已有对应物件定义")
+            if imgui.button("导出", u(100), u(30)):
+                path = payload.get("path", "").strip()
+                if not path:
+                    payload["error"] = "请填写导出路径"
+                else:
+                    if not path.lower().endswith(".fspak"):
+                        path += ".fspak"     # 自动补后缀（spec 第 5 节）
+                    err = ed.export_pak(
+                        path, payload.get("mode", "project"),
+                        payload.get("objs", True), payload.get("gens", False),
+                        payload.get("scene", True))
+                    if err:
+                        payload["error"] = err
+                    # 成功：export_pak 已把 dialog 换成 info 弹窗
+            imgui.same_line()
+            if imgui.button("取消", u(100), u(30)):
+                ed.dialog = None
+            if "error" in payload:
+                imgui.text(payload["error"])
+            imgui.end_popup()
+    elif kind == "info":
+        imgui.open_popup("提示")
+        if imgui.begin_popup_modal("提示",
+                                   flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
+            imgui.text(payload.get("msg", ""))
+            if imgui.button("知道了", u(100), u(30)):
+                ed.dialog = None
             imgui.end_popup()
     elif kind == "quit_confirm":
         # exit_app：关窗（X/Alt+F4）入口 → 退出程序；False：应用内退出
