@@ -5,8 +5,8 @@ import stat
 import zipfile
 from dataclasses import dataclass, field
 
-# 唯一允许写入的数据根子目录（spec 第 2 节白名单，逐字）
-WHITELIST_ROOTS = ("scene", "shader_packs", "track", "barrier")
+# 唯一允许写入的数据根子目录（fspak-export spec 第 2 节白名单，含 project）
+WHITELIST_ROOTS = ("scene", "shader_packs", "track", "barrier", "project")
 
 # 解压总大小（未压缩累计）上限，防 zip 炸弹（spec 第 2 节）
 MAX_TOTAL_BYTES = 2 * 1024 ** 3
