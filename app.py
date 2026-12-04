@@ -456,10 +456,14 @@ class App:
         self._exiting = True
 
     # ---- 主循环 ----
-    def run(self, max_frames=None):
+    def run(self, max_frames=None, pak_path=None):
         from screens.main_menu import MainMenuScreen
         import os
-        if os.environ.get("FLAME_EDITOR_PROJECT"):
+        if pak_path:
+            # 双击 .fspak 启动：首屏进安装确认（spec 2026-12-04 第 4 节）
+            from screens.pak_install import PakInstallScreen
+            self.switch(PakInstallScreen(pak_path))
+        elif os.environ.get("FLAME_EDITOR_PROJECT"):
             # 编辑器冒烟入口（Task 17 正式保留）：直接进编辑器页（需本地已有该工程）
             from project_store import load_project
             from screens.track_editor import TrackEditorScreen
