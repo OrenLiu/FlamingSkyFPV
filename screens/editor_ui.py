@@ -803,16 +803,22 @@ def draw_popups(ed):
                 imgui.text(payload["error"])
             imgui.end_popup()
     elif kind == "quit_confirm":
+        # exit_app：关窗（X/Alt+F4）入口 → 退出程序；False：应用内退出
+        # 按钮 → 回主菜单
+        exit_app = payload.get("exit_app", False)
         imgui.open_popup("未保存的改动")
         if imgui.begin_popup_modal("未保存的改动",
                                    flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
             imgui.text("工程有未保存的改动。")
             if imgui.button("保存并退出", u(120), u(30)):
-                ed._do_quit(save_first=True)
+                ed._do_quit(save_first=True, exit_app=exit_app)
             imgui.same_line()
             if imgui.button("不保存退出", u(120), u(30)):
-                from .main_menu import MainMenuScreen
-                ed.app.switch(MainMenuScreen())
+                if exit_app:
+                    ed._do_quit(exit_app=True)
+                else:
+                    from .main_menu import MainMenuScreen
+                    ed.app.switch(MainMenuScreen())
             imgui.same_line()
             if imgui.button("取消", u(80), u(30)):
                 ed.dialog = None

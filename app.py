@@ -170,6 +170,7 @@ class App:
         # 参数/飞行遥测快照（GET 组读运行时状态），on_change 是 SET 写信号
         # （置脏标志 → 飞行帧首重建飞控参数，即时生效）
         self.msp_params_dirty = False   # MSP SET 写参数脏标志（FlightScreen 消费）
+        self._exiting = False           # 关窗确认（编辑器未保存改动）后的退出请求
         self.msp_server = VfcServer(make_identity_handlers(),
                                     state_provider=self._msp_state,
                                     on_change=self._msp_on_change)
@@ -449,6 +450,11 @@ class App:
         飞控参数即时生效）。飞行页不在场时标志滞留，进飞行页首帧生效"""
         self.msp_params_dirty = True
 
+    def request_exit(self) -> None:
+        """请求退出主循环：关窗确认框（编辑器未保存改动）「保存/不保存
+        退出」最终通路；下一帧事件段后的安全点 return"""
+        self._exiting = True
+
     # ---- 主循环 ----
     def run(self, max_frames=None):
         from screens.main_menu import MainMenuScreen
@@ -500,6 +506,11 @@ class App:
                 self._apply_pending_resized_font()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
+                    # 关窗先问当前屏：有未保存改动的界面（编辑器）可拦截
+                    # （on_window_close 弹确认框），确认后走 request_exit
+                    hook = getattr(self.screen, "on_window_close", None)
+                    if callable(hook) and hook():
+                        continue
                     return
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_F3:
                     self.debug_overlay = not self.debug_overlay  # 全局热键，任意界面可用
@@ -525,6 +536,10 @@ class App:
                     continue
                 self._impl.process_event(event)
                 self.screen.handle_event(event)
+            if self._exiting:
+                # 确认框已同意退出（request_exit）：imgui 帧外安全返回，
+                # main.py 随后 save_all
+                return
             if self._flog: self._flog.mark("ev")
 
             self.poll_joysticks()

@@ -1099,16 +1099,31 @@ class TrackEditorScreen(Screen):
             return str(e)
 
     def request_quit(self):
-        self.dialog = ("quit_confirm", {}) if self.dirty else None
+        self.dialog = ("quit_confirm", {"exit_app": False}) if self.dirty else None
         if not self.dialog:
             self._do_quit()
 
-    def _do_quit(self, save_first: bool = False):
+    def on_window_close(self) -> bool:
+        """窗口关闭（点 X / Alt+F4）拦截钩子：有未保存改动时弹确认框
+        并拦下本次关闭（确认框按钮经 exit_app=True 走 request_exit 真正
+        退出程序）；干净态放行，由 App 直接退出"""
+        if self.dirty:
+            self.dialog = ("quit_confirm", {"exit_app": True})
+            return True
+        return False
+
+    def _do_quit(self, save_first: bool = False, exit_app: bool = False):
         if save_first:
             err = self.save()
             if err:
                 self.dialog = ("error", {"msg": err})
                 return
+        if exit_app:
+            # 关窗路径：请求主循环退出（帧外安全点返回，main.py 随后
+            # save_all）；不切屏，清掉弹窗防下一帧重开
+            self.app.request_exit()
+            self.dialog = None
+            return
         from .main_menu import MainMenuScreen
         self.app.switch(MainMenuScreen())
 
