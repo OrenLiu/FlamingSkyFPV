@@ -230,9 +230,12 @@ def _status_windows() -> str:
     if winreg is None:
         return "unsupported"
     try:
-        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
-                                 rf"Software\Classes\.{_EXT}",
-                                 0, winreg.KEY_READ)
+        # 状态是只读查询：OpenKey 缺键抛 FileNotFoundError（⊂ OSError）绝不创建；
+        # 此前用 CreateKeyEx 会在 HKCU 留空键（解绑后再查又复活一个），
+        # 设置页曾每帧调用使其以帧率发生（最终审查 Finding 3）
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             rf"Software\Classes\.{_EXT}",
+                             0, winreg.KEY_READ)
     except OSError:
         return "unbound"
     try:

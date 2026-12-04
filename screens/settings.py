@@ -39,6 +39,10 @@ class SettingsScreen(Screen):
         self._preset_id = app.settings.shader_preset if app.settings.shader_preset in valid_ids \
             else "builtin_performance"
         self._assoc_msg = ""   # 扩展包绑定/解绑结果反馈（spec 2026-12-04 第 6 节）
+        # 关联状态只在进页时查询一次并缓存：Windows 上查询走注册表（虽已改只读），
+        # 每帧重算纯浪费且会把状态实现的任何副作用放大到帧率级（最终审查 Finding 3）；
+        # 绑定/解绑点击 handler 末尾会失效刷新本缓存
+        self._assoc_status = association.association_status()
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -116,7 +120,7 @@ class SettingsScreen(Screen):
         # 扩展包文件关联（spec 2026-12-04 第 6 节）：状态行 + 绑定/解绑按钮
         imgui.separator()
         imgui.text("扩展包")
-        status = association.association_status()
+        status = self._assoc_status  # enter() 缓存；绑定/解绑后失效刷新
         status_labels = {"bound": "已绑定（双击 .fspak 可打开）",
                          "unbound": "未绑定",
                          "unsupported": "当前平台不支持"}
@@ -133,11 +137,15 @@ class SettingsScreen(Screen):
     def _on_bind_clicked(self):
         ok, msg = association.bind_fspak_association()
         self._assoc_msg = msg
+        # 绑定改变了系统状态：重查一次刷新缓存（render 每帧只读缓存）
+        self._assoc_status = association.association_status()
         log.info("fspak association bind: ok=%s msg=%s", ok, msg)
 
     def _on_unbind_clicked(self):
         ok, msg = association.unbind_fspak_association()
         self._assoc_msg = msg
+        # 解绑同样失效刷新缓存（对称于绑定）
+        self._assoc_status = association.association_status()
         log.info("fspak association unbind: ok=%s msg=%s", ok, msg)
 
 def _main_menu():
