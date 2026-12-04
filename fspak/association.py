@@ -193,10 +193,52 @@ def unbind_fspak_association() -> tuple:
 # ---- Windows 分支（Task 4 实现；Linux 下不触发） ----
 
 def _bind_windows(launch_cmd: str) -> tuple:
-    raise NotImplementedError  # Task 4
+    """HKCU 注册表注册（spec 第 5 节）：.fspak 扩展键 → ProgID → open 命令。"""
+    if winreg is None:
+        return False, "winreg 不可用（非 Windows 平台）"
+    ext_key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                                 rf"Software\Classes\.{_EXT}")
+    winreg.SetValueEx(ext_key, "", 0, winreg.REG_SZ, _PROGID)
+    ext_key.Close()
+    cls_key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                                 rf"Software\Classes\{_PROGID}")
+    winreg.SetValueEx(cls_key, "", 0, winreg.REG_SZ, "FlamingSkyFPV 扩展包")
+    # 默认图标：打包版 exe 同目录 icon.ico（构建期放置）；缺失时静默略过
+    icon = Path(sys.executable).with_name("icon.ico")
+    if icon.is_file():
+        winreg.SetValueEx(cls_key, "DefaultIcon", 0, winreg.REG_SZ, str(icon))
+    cmd_key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                                 rf"Software\Classes\{_PROGID}\shell\open\command")
+    winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, f'{launch_cmd} "%1"')
+    cmd_key.Close()
+    cls_key.Close()
+    return True, "已绑定 .fspak 双击打开（Windows 注册表）"
+
 
 def _unbind_windows() -> tuple:
-    raise NotImplementedError  # Task 4
+    if winreg is None:
+        return False, "winreg 不可用（非 Windows 平台）"
+    for sub in (rf"Software\Classes\.{_EXT}", rf"Software\Classes\{_PROGID}"):
+        try:
+            winreg.DeleteTree(winreg.HKEY_CURRENT_USER, sub)
+        except OSError:
+            pass  # 键不存在 = 已解绑，幂等
+    return True, "已解绑 .fspak 文件关联"
+
 
 def _status_windows() -> str:
-    raise NotImplementedError  # Task 4
+    if winreg is None:
+        return "unsupported"
+    try:
+        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                                 rf"Software\Classes\.{_EXT}",
+                                 0, winreg.KEY_READ)
+    except OSError:
+        return "unbound"
+    try:
+        progid, _ = winreg.QueryValueEx(key, "")
+    except OSError:
+        return "unbound"
+    finally:
+        key.Close()
+    return "bound" if progid == _PROGID else "unbound"
