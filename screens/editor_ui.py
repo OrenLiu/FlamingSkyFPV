@@ -44,12 +44,14 @@ def draw_menu_bar(ed):
             if imgui.menu_item("另存为…")[0]:
                 ed.close_gen_op()      # 新操作：先收口实时调参会话
                 ed.dialog = ("save_as", {"name": ed.proj.name})
-            if imgui.menu_item("另存为(外部)…")[0]:
-                ed.close_gen_op()
-                ed.dialog = ("export_pak", {"mode": "project"})
             if imgui.menu_item("导出为赛道…")[0]:
                 ed.close_gen_op()
                 ed.dialog = ("export", {"name": ed.proj.name})
+            imgui.separator()
+            # 外部导出组（fspak）：两项相邻成组，与常规保存/导出以线分隔
+            if imgui.menu_item("另存为(外部)…")[0]:
+                ed.close_gen_op()
+                ed.dialog = ("export_pak", {"mode": "project"})
             if imgui.menu_item("导出为赛道(外部)…")[0]:
                 ed.close_gen_op()
                 ed.dialog = ("export_pak", {"mode": "track"})
