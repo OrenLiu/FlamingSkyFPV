@@ -36,3 +36,6 @@ dist/
 *.spec
 flight_rec.jsonl
 project/
+
+# 图标
+icon.ico
