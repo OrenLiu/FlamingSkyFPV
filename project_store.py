@@ -435,19 +435,19 @@ def collect_project_pak_entries(proj, include_barriers=True,
     return entries
 
 
-def collect_track_pak_entries(proj, track_id, include_barriers=True,
-                              include_scene=True, barrier_root="barrier",
-                              scene_root="scene",
+def collect_track_pak_entries(proj, track_id, staging_dir,
+                              include_barriers=True, include_scene=True,
+                              barrier_root="barrier", scene_root="scene",
                               project_root="project") -> list:
-    """赛道包条目：临时目录跑 export_track（复用剥离/贴图/自校验）→
-    track/<track_id>/ +（可选）物件/场景。无生成器开关（赛道档剥离生成器，
-    spec 第 5 节）。"""
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        dest = export_track(proj, track_id, track_root=td,
-                            barrier_root=barrier_root, scene_root=scene_root,
-                            project_root=project_root)
-        entries = _dir_entries(dest, f"track/{track_id}")
+    """赛道包条目：在 staging_dir（**调用方持有**）跑 export_track（复用
+    剥离/贴图/自校验）→ track/<track_id>/ +（可选）物件/场景。
+    staging 生命周期须覆盖到 write_pak 消费之后（真值回归 2026-12-04：
+    自管 TemporaryDirectory 返回即删，源路径失效）。无生成器开关（赛道档
+    剥离生成器，spec 第 5 节）。"""
+    dest = export_track(proj, track_id, track_root=staging_dir,
+                        barrier_root=barrier_root, scene_root=scene_root,
+                        project_root=project_root)
+    entries = _dir_entries(dest, f"track/{track_id}")
     if include_barriers:
         entries += _barrier_entries(
             {m.type for m in proj.models},

@@ -48,11 +48,13 @@ README 双语「扩展包」小节措辞补「工程」。校验测试同步（`
     proj.generators}`）——仅工程导出暴露此开关（用户裁定）
   - include_scene：`scene/<proj.scene>/` 全目录
   - 被引用物件/生成器/场景在本地缺失 → `FileNotFoundError`（导出中止并提示）
-- `collect_track_pak_entries(proj, track_id, include_barriers=True,
+- `collect_track_pak_entries(proj, track_id, staging_dir, include_barriers=True,
   include_scene=True, ...)`
-  - 临时目录（`tempfile.mkdtemp`）作 track_root 跑既有 `export_track`
-    （复用剥离 gid/generators/references、拷贴图、load_track_dir 自校验），
-    产出 `track/<track_id>/` 条目；结束删除临时目录（try/finally）
+  - 在 `staging_dir`（**调用方持有**——生命周期须覆盖到 write_pak 消费之后，
+    2026-12-04 真值回归：自管 TemporaryDirectory 返回即删致源路径失效）作
+    track_root 跑既有 `export_track`（复用剥离 gid/generators/references、
+    拷贴图、load_track_dir 自校验），产出 `track/<track_id>/` 条目；
+    调用方用后清理（track_editor.export_pak 以 mkdtemp+finally rmtree 兜底）
   - include_barriers / include_scene 同上（无生成器开关）
 
 ## 5. UI（screens/editor_ui.py / screens/track_editor.py）

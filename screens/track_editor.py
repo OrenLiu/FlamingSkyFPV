@@ -7,6 +7,8 @@ import copy
 import itertools
 import logging
 import math
+import shutil
+import tempfile
 from pathlib import Path
 
 import glm
@@ -1104,21 +1106,28 @@ class TrackEditorScreen(Screen):
         """外部导出 .fspak（spec 2026-12-04-fspak-export 第 5 节）。
         成功置 info 弹窗并返回 None；失败返回错误字符串（弹窗行内显示，
         用户的路径/开关输入不丢失）。"""
+        staging = None
         try:
             if mode == "project":
                 entries = collect_project_pak_entries(
                     self.proj, include_barriers=pack_objs,
                     include_generators=pack_gens, include_scene=pack_scene)
             else:
-                # 赛道 id 与「导出为赛道…」同法：名称派生（自动过白名单）
+                # 赛道 id 与「导出为赛道…」同法：名称派生（自动过白名单）。
+                # staging 持有到 write_pak 消费后（真值回归 2026-12-04），
+                # finally 统一清理
+                staging = tempfile.mkdtemp(prefix="fspak_track_")
                 track_id = auto_pid(self.proj.name)
                 entries = collect_track_pak_entries(
-                    self.proj, track_id, include_barriers=pack_objs,
-                    include_scene=pack_scene)
+                    self.proj, track_id, staging_dir=staging,
+                    include_barriers=pack_objs, include_scene=pack_scene)
             write_pak(path, entries)
         except Exception as e:
             log.warning("外部导出失败: %s", e, exc_info=True)
             return str(e)
+        finally:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
         log.info("exported fspak: %s (mode=%s objs=%s gens=%s scene=%s)",
                  path, mode, pack_objs, pack_gens, pack_scene)
         self.dialog = ("info", {"msg": f"已导出到 {path}"})
