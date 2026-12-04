@@ -381,3 +381,79 @@ def export_track(proj, track_id, track_root="track", barrier_root="barrier",
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return dest
+
+# ---- 外部导出 fspak：条目收集（spec 2026-12-04-fspak-export 第 4 节）----
+
+def _dir_entries(base, prefix: str) -> list:
+    """目录下全部文件 → [(绝对路径, prefix/相对正斜杠 arcname)]；缺失抛。"""
+    base = Path(base)
+    if not base.is_dir():
+        raise FileNotFoundError(f"目录不存在: {base}")
+    return [(str(p), f"{prefix}/{p.relative_to(base).as_posix()}")
+            for p in sorted(base.rglob("*")) if p.is_file()]
+
+
+def _single_file_entry(path, arcname: str) -> tuple:
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"文件不存在: {path}")
+    return (str(path), arcname)
+
+
+def _barrier_entries(mids, cids, gen_ids, barrier_root) -> list:
+    """被引用的物件/生成器 → 条目；引用缺失抛 FileNotFoundError（导出中止）。"""
+    entries = []
+    for mid in sorted(mids):
+        entries += _dir_entries(Path(barrier_root) / "models" / mid,
+                                f"barrier/models/{mid}")
+    for cid in sorted(cids):
+        entries.append(_single_file_entry(
+            Path(barrier_root) / "checkpoint" / f"{cid}.json",
+            f"barrier/checkpoint/{cid}.json"))
+    for gid in sorted(gen_ids):
+        entries += _dir_entries(Path(barrier_root) / "generators" / gid,
+                                f"barrier/generators/{gid}")
+    return entries
+
+
+def collect_project_pak_entries(proj, include_barriers=True,
+                                include_generators=False, include_scene=True,
+                                project_root="project",
+                                barrier_root="barrier",
+                                scene_root="scene") -> list:
+    """工程包条目：project/<pid>/ 全目录 +（可选）被引用物件/生成器/场景。
+    返回 [(绝对源路径, 数据根相对 arcname)]。"""
+    entries = _dir_entries(Path(project_root) / proj.pid, f"project/{proj.pid}")
+    if include_barriers:
+        entries += _barrier_entries(
+            {m.type for m in proj.models},
+            {c.type for c in proj.checkpoints},
+            {g.id for g in proj.generators} if include_generators else set(),
+            barrier_root)
+    if include_scene:
+        entries += _dir_entries(Path(scene_root) / proj.scene,
+                                f"scene/{proj.scene}")
+    return entries
+
+
+def collect_track_pak_entries(proj, track_id, include_barriers=True,
+                              include_scene=True, barrier_root="barrier",
+                              scene_root="scene",
+                              project_root="project") -> list:
+    """赛道包条目：临时目录跑 export_track（复用剥离/贴图/自校验）→
+    track/<track_id>/ +（可选）物件/场景。无生成器开关（赛道档剥离生成器，
+    spec 第 5 节）。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        dest = export_track(proj, track_id, track_root=td,
+                            barrier_root=barrier_root, scene_root=scene_root,
+                            project_root=project_root)
+        entries = _dir_entries(dest, f"track/{track_id}")
+    if include_barriers:
+        entries += _barrier_entries(
+            {m.type for m in proj.models},
+            {c.type for c in proj.checkpoints},
+            set(), barrier_root)
+    if include_scene:
+        entries += _dir_entries(Path(scene_root) / proj.scene,
+                                f"scene/{proj.scene}")
+    return entries
