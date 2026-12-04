@@ -45,7 +45,7 @@
 **产物 `InstallPlan`**：纯 dataclass（条目列表、程序文件列表、覆盖列表、
 包名、错误原因、是否合法），校验逻辑零 UI / 零落盘依赖，pytest 直接测。
 包允许含多个顶层白名单目录（如 `scene/A/` + `track/B/`）；展示名 = 排序后
-第一个顶层目录名。
+第一个条目路径的前两段（如 `scene/bando_factory`；路径仅一段时取该段）。
 
 ## 3. 安装（fspak/installer.py）
 
