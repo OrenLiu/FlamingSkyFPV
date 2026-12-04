@@ -16,6 +16,10 @@ log = logging.getLogger(__name__)
 FPS_MODES = ["vsync", "30", "60", "120", "144", "165", "240", "unlimited"]
 FPS_LABELS = ["垂直同步", "30", "60", "120", "144", "165", "240", "无限制"]
 
+# 固定底条高（返回/保存并应用行，含内边距；内容子区域高度扣除用，
+# drone_params.EDIT_FOOTER_H 同手法）
+SETTINGS_FOOTER_H = 64
+
 # 显示模式下拉：存档值 ↔ 中文标签（config_store.DISPLAY_MODES 顺序即下拉顺序）
 DISPLAY_MODE_LABELS = {
     "fullscreen": "全屏",
@@ -53,6 +57,9 @@ class SettingsScreen(Screen):
         io = imgui.get_io()
         imgui.set_next_window_size(io.display_size[0], io.display_size[1])
         imgui.begin("##settings", flags=imgui.WINDOW_NO_TITLE_BAR | imgui.WINDOW_NO_MOVE)
+        # 内容区滚动 + 底条固定：表单/扩展包等在子区域内随滚轮滚动；
+        # 返回/保存并应用留在外层窗口最底部，不随滚轮移动（drone_params 同手法）
+        imgui.begin_child("设置区", height=-u(SETTINGS_FOOTER_H))
         imgui.text("设置")
         # 显示模式下拉：三态（存档值映射见模块头 DISPLAY_MODE_LABELS）
         modes = list(DISPLAY_MODES)
@@ -82,7 +89,29 @@ class SettingsScreen(Screen):
         self._preset_id = preset_ids[preset_picked]
         if self.app.preset_fallback:
             imgui.text("画质预设无效，已回落性能优先")
-        # 底部按钮行：左「返回」右「保存并应用」
+        if self.app.restart_needed:
+            imgui.text("窗口重建失败：设置将在下次启动生效")
+        # 无效文件夹包：页面下方文字行列出（镜像 flight 场景选择，不进下拉）
+        for p in self.app.packs:
+            if not p.valid:
+                imgui.text(f"{p.name}（无效：{p.error}）已跳过")
+        # 扩展包文件关联（spec 2026-12-04 第 6 节）：状态行 + 绑定/解绑按钮
+        imgui.separator()
+        imgui.text("扩展包")
+        status = self._assoc_status  # enter() 缓存；绑定/解绑后失效刷新
+        status_labels = {"bound": "已绑定（双击 .fspak 可打开）",
+                         "unbound": "未绑定",
+                         "unsupported": "当前平台不支持"}
+        imgui.text(f"文件关联：{status_labels.get(status, status)}")
+        if imgui.button("绑定 .fspak 文件", u(200), u(40)):
+            self._on_bind_clicked()
+        imgui.same_line()
+        if imgui.button("解绑", u(120), u(40)):
+            self._on_unbind_clicked()
+        if self._assoc_msg:
+            imgui.text(self._assoc_msg)
+        imgui.end_child()
+        # 固定底条（子区域外，不随滚轮）：左「返回」右「保存并应用」
         if imgui.button("返回", u(200), u(40)):
             self.app.switch(_main_menu())
         imgui.same_line()
@@ -111,27 +140,6 @@ class SettingsScreen(Screen):
                 # 画质变更走帧边界 reload（rebuild 分支会先清本标记：rebuild 尾部
                 # 已含 reload_shader_preset，两者同置位时只走 rebuild，spec 5.7）
                 self.app._pending_preset_reload = True
-        if self.app.restart_needed:
-            imgui.text("窗口重建失败：设置将在下次启动生效")
-        # 无效文件夹包：页面下方文字行列出（镜像 flight 场景选择，不进下拉）
-        for p in self.app.packs:
-            if not p.valid:
-                imgui.text(f"{p.name}（无效：{p.error}）已跳过")
-        # 扩展包文件关联（spec 2026-12-04 第 6 节）：状态行 + 绑定/解绑按钮
-        imgui.separator()
-        imgui.text("扩展包")
-        status = self._assoc_status  # enter() 缓存；绑定/解绑后失效刷新
-        status_labels = {"bound": "已绑定（双击 .fspak 可打开）",
-                         "unbound": "未绑定",
-                         "unsupported": "当前平台不支持"}
-        imgui.text(f"文件关联：{status_labels.get(status, status)}")
-        if imgui.button("绑定 .fspak 文件", u(200), u(40)):
-            self._on_bind_clicked()
-        imgui.same_line()
-        if imgui.button("解绑", u(120), u(40)):
-            self._on_unbind_clicked()
-        if self._assoc_msg:
-            imgui.text(self._assoc_msg)
         imgui.end()
 
     def _on_bind_clicked(self):
