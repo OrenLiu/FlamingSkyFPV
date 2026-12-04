@@ -74,6 +74,12 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
 ### Features
 
 - **Custom scenes**: scenes, tracks and obstacles are scene units organized as folders — drop one into `scene/` and restart the program, and it shows up in the flight list.
+- **Resource packs (.fspak)**（扩展包）: bundle scenes/tracks/gates/shader packs as a
+  zip with the `.fspak` suffix; after binding the file association in
+  Settings, double-click to install. Packs containing program files
+  (Python/shaders/scripts) require a trust confirmation before install;
+  packs that try to overwrite the program itself or settings are rejected
+  outright.
 - **Race track mode**（竞速赛道模式）: Load tracks from `track/` (barrier
   models + directional checkpoints), set lap count and start the race —
   three count-down beeps plus a randomized final beep, false-start penalty;
