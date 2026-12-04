@@ -858,13 +858,17 @@ def draw_popups(ed):
         imgui.open_popup(title)
         if imgui.begin_popup_modal(title,
                                    flags=imgui.WINDOW_ALWAYS_AUTO_RESIZE)[0]:
-            # 参数一：文件名（完整路径）+ 浏览（系统保存窗，spec 第 5 节）
+            # 参数一：文件名（完整路径）+ 浏览（系统保存窗，spec 第 5 节）。
+            # 布局（用户裁定）：标签在输入框左侧「文件名: [    ] [浏览]」，
+            # 故标签用独立 text + 输入框用 ## 隐藏标签
+            imgui.text("文件名:")
+            imgui.same_line()
             changed, nv = imgui.input_text(
-                "文件名", payload.setdefault("path", ""), 300)
+                "##pak_path", payload.setdefault("path", ""), 300)
             if changed:
                 payload["path"] = nv
             imgui.same_line()
-            if imgui.button("浏览…", u(80), u(0)):
+            if imgui.button("浏览…", u(80), u(24)):
                 picked = system_save_dialog(title, payload.get("path", ""))
                 if picked:
                     payload["path"] = picked
