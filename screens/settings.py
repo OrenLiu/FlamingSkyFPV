@@ -8,6 +8,7 @@ from .base import Screen
 from app import RESOLUTIONS
 from config_store import DISPLAY_MODES
 from ui_scale import u
+from fspak import association
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class SettingsScreen(Screen):
         valid_ids = [p.id for p in app.packs if p.valid]
         self._preset_id = app.settings.shader_preset if app.settings.shader_preset in valid_ids \
             else "builtin_performance"
+        self._assoc_msg = ""   # 扩展包绑定/解绑结果反馈（spec 2026-12-04 第 6 节）
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -111,7 +113,32 @@ class SettingsScreen(Screen):
         for p in self.app.packs:
             if not p.valid:
                 imgui.text(f"{p.name}（无效：{p.error}）已跳过")
+        # 扩展包文件关联（spec 2026-12-04 第 6 节）：状态行 + 绑定/解绑按钮
+        imgui.separator()
+        imgui.text("扩展包")
+        status = association.association_status()
+        status_labels = {"bound": "已绑定（双击 .fspak 可打开）",
+                         "unbound": "未绑定",
+                         "unsupported": "当前平台不支持"}
+        imgui.text(f"文件关联：{status_labels.get(status, status)}")
+        if imgui.button("绑定 .fspak 文件", u(200), u(40)):
+            self._on_bind_clicked()
+        imgui.same_line()
+        if imgui.button("解绑", u(120), u(40)):
+            self._on_unbind_clicked()
+        if self._assoc_msg:
+            imgui.text(self._assoc_msg)
         imgui.end()
+
+    def _on_bind_clicked(self):
+        ok, msg = association.bind_fspak_association()
+        self._assoc_msg = msg
+        log.info("fspak association bind: ok=%s msg=%s", ok, msg)
+
+    def _on_unbind_clicked(self):
+        ok, msg = association.unbind_fspak_association()
+        self._assoc_msg = msg
+        log.info("fspak association unbind: ok=%s msg=%s", ok, msg)
 
 def _main_menu():
     from .main_menu import MainMenuScreen
