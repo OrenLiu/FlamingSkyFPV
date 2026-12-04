@@ -65,18 +65,26 @@ class PakInstallScreen(Screen):
                 self._to_main_menu()
         else:  # confirm
             p = self.ctrl.plan
+            # 默认只显示提示摘要与敏感（程序文件）警告；明细折叠展开查看
+            # （用户裁定 2026-12-04）。collapsing_header 返回 (expanded,
+            # visible) 二元组，必须取 [0] 判展开（editor_ui 物件栏同坑）
             imgui.text(f"包：{p.name}")
             imgui.text(f"共 {len(p.entries)} 个条目"
                        f"（将覆盖 {len(p.overwrites)} 个已有文件）")
-            for entry in p.overwrites:
-                imgui.bullet_text(f"覆盖：{entry}")
+            if p.overwrites:
+                if imgui.collapsing_header(
+                        f"将覆盖的文件（{len(p.overwrites)}）")[0]:
+                    for entry in p.overwrites:
+                        imgui.bullet_text(entry)
             if p.program_files:
                 imgui.push_style_color(imgui.COLOR_TEXT, 1.0, 0.6, 0.3, 1.0)
-                imgui.text("警告：该包包含程序文件（安装即执行第三方代码，")
-                imgui.text("请确认来源可信后再继续！）")
+                imgui.text(f"警告：该包包含 {len(p.program_files)} 个程序文件"
+                           "（安装即执行第三方代码，请确认来源可信后再继续！）")
                 imgui.pop_style_color(1)
-                for f in p.program_files:
-                    imgui.bullet_text(f)
+                if imgui.collapsing_header(
+                        f"程序文件清单（{len(p.program_files)}）")[0]:
+                    for f in p.program_files:
+                        imgui.bullet_text(f)
                 _, self.ctrl.trusted = imgui.checkbox("我已确认来源可信",
                                                       self.ctrl.trusted)
             # 安装按钮：不可用时置灰（程序文件未勾选信任）
