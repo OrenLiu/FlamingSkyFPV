@@ -5,7 +5,7 @@ import logging
 import imgui
 import pygame
 from .base import Screen
-from app import RESOLUTIONS
+from app import RESOLUTIONS, aspect_label
 from config_store import DISPLAY_MODES
 from ui_scale import u
 from fspak import association
@@ -66,16 +66,25 @@ class SettingsScreen(Screen):
         _, picked = imgui.combo("显示模式", modes.index(self._mode),
                                 [DISPLAY_MODE_LABELS[m] for m in modes])
         self._mode = modes[picked]
-        # 分辨率：窗口化跟随窗口（只读文本）；全屏/固定窗口 = 下拉候选
+        # 分辨率：窗口化跟随窗口（只读文本）；全屏/固定窗口 = 下拉候选。
+        # 候选 = RESOLUTIONS（多比例）+ 桌面原生尺寸（若不在列表则补一个
+        # 「桌面原生」项——保证任何屏幕都有铺满无黑边的选项）
         if self._mode == "window":
-            cw, ch = pygame.display.get_surface().get_size()
+            cw, ch = self.app._display_size
             imgui.text(f"分辨率：跟随窗口大小（当前 {cw} × {ch}，拖拽窗口边缘或最大化调整）")
         else:
-            labels = [f"{w} × {h}" for w, h in RESOLUTIONS]
-            current = next((i for i, r in enumerate(RESOLUTIONS)
+            desktop = tuple(pygame.display.get_desktop_sizes()[0])
+            candidates = list(RESOLUTIONS)
+            if desktop not in candidates:
+                candidates.append(desktop)
+            labels = []
+            for w, h in candidates:
+                ratio = "桌面原生" if (w, h) == desktop else aspect_label(w, h)
+                labels.append(f"{w} × {h}（{ratio}）" if ratio else f"{w} × {h}")
+            current = next((i for i, r in enumerate(candidates)
                             if list(r) == self._res), 0)
             _, picked = imgui.combo("分辨率", current, labels)
-            self._res = list(RESOLUTIONS[picked])
+            self._res = list(candidates[picked])
         # 最大帧率下拉（vsync/无限制/数字档）
         fps_idx = FPS_MODES.index(self._fps)
         _, fps_picked = imgui.combo("最大帧率", fps_idx, FPS_LABELS)

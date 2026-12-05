@@ -979,8 +979,9 @@ class FlightScreen(Screen):
         geom = self._track.checkpoints[idx]
         d = signed_dist(self._world.pos, geom.origin_b, geom.normal_b)
         io = imgui.get_io()
-        rect = getattr(self.app, "_scale_rect", None) or \
-            (0.0, 0.0, io.display_size.x, io.display_size.y)
+        # 3D 上屏矩形＝UI 坐标系原点起步（全屏缩放模式下 io.display_size
+        # 即等比矩形尺寸，App 权威值维护，标注与 imgui 布局同域）
+        rect = (0.0, 0.0, io.display_size.x, io.display_size.y)
         fov = getattr(soup3D, "proj_fov", 60.0)
         xy = project_marker(geom.center_r, self._cam_pos, self._cam_quat,
                             fov, rect)

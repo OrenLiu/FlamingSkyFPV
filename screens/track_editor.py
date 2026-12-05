@@ -298,12 +298,10 @@ class TrackEditorScreen(Screen):
         soup3D.camera.update()
 
     def view_rect(self):
-        r = getattr(self.app, "_scale_rect", None)
-        if r is not None:
-            return r
-        # 窗口化用 imgui io.display_size（App 由 VIDEORESIZE 事件维护的权威
-        # 值）：pygame surface 尺寸不随真实拖拽更新（app.py 已知坑），用它的
-        # 话 resize 后投影/标注会按旧窗口尺寸换算 → 序号/箭头偏移
+        # UI 坐标系下的 3D 视口矩形：全屏缩放模式下 io.display_size 即等比
+        # 上屏矩形（App._display_size 权威值），imgui 布局与拾投射同域；
+        # 窗口化＝整窗。pygame surface 尺寸不随真实拖拽更新（app.py 已知
+        # 坑），不可使用
         io = imgui.get_io()
         return (0.0, 0.0, io.display_size.x, io.display_size.y)
 
@@ -385,7 +383,7 @@ class TrackEditorScreen(Screen):
         # 框选拖拽中：每帧刷新矩形供 UI 背景层绘制（_finish_box 收尾清 None）
         if self._drag is not None and self._drag[0] == "box":
             x0, y0 = self._drag[1]
-            self.box_drag_rect = (x0, y0, *pygame.mouse.get_pos())
+            self.box_drag_rect = (x0, y0, *self.app.ui_mouse_pos())
 
     def render_ui(self):
         # 惰性导入防环：editor_ui 顶层 import 本模块的常量与 snap3
@@ -647,7 +645,7 @@ class TrackEditorScreen(Screen):
             return None
         if imgui.get_io().want_capture_mouse:
             return None
-        hit = self._handle_hit(pygame.mouse.get_pos(), u(10))
+        hit = self._handle_hit(self.app.ui_mouse_pos(), u(10))
         if hit is None:
             return None
         hs = self._selected_handles()
@@ -733,7 +731,7 @@ class TrackEditorScreen(Screen):
             w, h = imageio.imread(path).shape[:2][::-1]   # (高,宽)→(宽,高)
         except Exception:            # 非图片/读失败：退 1:1 方块（宽仍 10m）
             w, h = 1, 1
-        hit = self.ground_hit(*pygame.mouse.get_pos())
+        hit = self.ground_hit(*self.app.ui_mouse_pos())
         pos = hit if hit else (0.0, 0.1, 0.0)
         r = ReferenceObj(file=name, pos=pos, yaw=0.0,
                          size=(10.0, 10.0 * h / max(w, 1)), opacity=0.5,
@@ -1417,7 +1415,7 @@ class TrackEditorScreen(Screen):
             return None
         if imgui.get_io().want_capture_mouse:
             return None
-        info = self._gizmo_hit(pygame.mouse.get_pos(), u(10))
+        info = self._gizmo_hit(self.app.ui_mouse_pos(), u(10))
         return None if info is None else (info[0], info[3])
 
     def _gizmo_pick(self, pos) -> "str | None":
@@ -1775,7 +1773,7 @@ class TrackEditorScreen(Screen):
         elif k == pygame.K_v and mod & pygame.KMOD_CTRL:
             if self._drag and self._drag[0] == "gizmo":
                 return    # 拖拽中禁粘贴：改列表即改 snap0 语义
-            self.paste(self.ground_hit(*pygame.mouse.get_pos()))
+            self.paste(self.ground_hit(*self.app.ui_mouse_pos()))
         elif k == pygame.K_DELETE:
             if self._drag and self._drag[0] == "gizmo":
                 return    # 拖拽中禁删除：会造出跨删除的撤销单元
