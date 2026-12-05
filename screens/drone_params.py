@@ -15,7 +15,8 @@ from config_store import (DRONES_DIR, DroneParams, PIDGains, RateParams,
                           TuneParams, VirtualFCParams, default_drone_params,
                           DEFAULT_PRESET_ID, copy_preset, delete_preset,
                           list_preset_ids, load_preset, save_preset,
-                          sanitize_preset_id, set_cells_auto, set_cells_manual)
+                          sanitize_preset_id, set_cells_auto, set_cells_manual,
+                          clamp_camera_fov)
 from physics.battery import CHEMS   # 真实电池模拟：化学体系标签/满电放空参考值
 from ui_scale import u
 
@@ -569,6 +570,11 @@ class DroneParamsScreen(Screen):
         p.drag_k = _input("空气阻力", p.drag_k, 0.001, "%.3g", default=d.drag_k)
         p.camera_angle_deg = _input("摄像头角度 (°)", p.camera_angle_deg, 1.0,
                                     default=d.camera_angle_deg)
+        # 视野角度（垂直 FOV）：默认 75 = 引擎既有值；写回钳位 [30, 150]
+        # （飞行页应用端同款兜底，边界见 config_store.CAMERA_FOV_MIN/MAX）
+        p.camera_fov_deg = clamp_camera_fov(
+            _input("视野角度 (°)", p.camera_fov_deg, 1.0,
+                   default=d.camera_fov_deg))
 
     def _render_convert_modal(self):
         """「转换为虚拟飞控/参数模式」确认弹窗（有损动作：调参域易手，先确认；

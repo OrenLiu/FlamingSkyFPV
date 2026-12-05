@@ -11,7 +11,7 @@
 [![UI](https://img.shields.io/badge/UI-Dear%20ImGui-20B2AA)](https://github.com/ocornut/imgui)
 [![Window & Input](https://img.shields.io/badge/Window%20%26%20Input-pygame-6C5CE7)](https://www.pygame.org/)
 
-Open-source FPV drone simulator where everything is customizable: import your own scenes, tracks and obstacles; every parameter is open (Rate / PID / weight / KV / camera angle) — change it and fly.
+Open-source FPV drone simulator where everything is customizable: import your own scenes, tracks and obstacles; every parameter is open (Rate / PID / weight / KV / camera angle / FOV) — change it and fly.
 
 *The interface is currently Chinese-only. On-screen labels are given below in English, with the original Chinese in parentheses.*
 
@@ -87,7 +87,7 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
   circle when approaching from the correct side, red cross when reversed),
   with total and per-lap times shown at the finish.
   See `docs/specs/2026-11-29-race-mode-design.md` for the track / barrier / checkpoint file formats.
-- **Every parameter is open**: Rate, PID, TPA, camera angle, weight, motor KV, battery, air drag and more are all adjustable, and take effect as soon as you save. Multiple drone presets can be created, copied, renamed, deleted and switched at any time.
+- **Every parameter is open**: Rate, PID, TPA, camera angle, FOV, weight, motor KV, battery, air drag and more are all adjustable, and take effect as soon as you save. Multiple drone presets can be created, copied, renamed, deleted and switched at any time.
 - **Two ways to tune**: in "Parameter Mode"（参数模式）you tune directly in the app; in "Virtual FC Mode"（虚拟飞控模式）Rate / PID / TPA are handed over to the Betaflight ground station and take effect as soon as you save.
 - **Realistic battery simulation**: voltage sag and capacity drain are modeled from battery chemistry, cell count, capacity and C-rating, with OSD warnings when the voltage gets low.
 - **Betaflight-style OSD**: Virtual FC Mode displays an OSD on the MAX7456 character grid; which elements are shown and where are edited in the ground station.
@@ -124,7 +124,7 @@ The "Drone Parameters" page manages all drone presets as a list: click a row to 
 | Rate | Rate type: `betaflight_actual` (Betaflight Actual Rates) or `linear` (linear, with an extra "max deg/s at full stick" field); RC Rate, Super Rate and Expo for roll, pitch and yaw independently |
 | PID | P, I and D for each axis, on the Betaflight scale |
 | TPA | Attenuation percentage and breakpoint |
-| Frame | Weight, motor KV, thrust-to-weight ratio, air drag, camera angle |
+| Frame | Weight, motor KV, thrust-to-weight ratio, air drag, camera angle, FOV |
 | Battery | With "Realistic Battery Simulation"（真实电池模拟）on: chemistry (LiPo / LiHV / Li-ion), cell count, capacity, C-rating, and the warning / minimum / maximum cell voltage; with it off, the battery voltage is set directly |
 
 Every drone has two tuning modes, switched at the bottom of the edit view:

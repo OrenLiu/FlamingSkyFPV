@@ -18,6 +18,7 @@ from track_loader import (list_tracks, apply_texture_replacement,
 from race import (RaceState, project_marker, signed_dist,
                   BEEP_FREQ, FINAL_BEEP_FREQ)
 from audio import BeepPlayer
+from config_store import clamp_camera_fov
 from cover_cache import (cover_uv_crop, load_cover_texture, free_cover_texture,
                          COVER_BOX_W, COVER_BOX_H)
 from osd import compose_state, build_frame, OSD_COLS, OSD_ROWS
@@ -28,6 +29,18 @@ from ui_scale import u
 from static_render import merge_static, render_static
 
 log = logging.getLogger(__name__)
+
+# 引擎默认垂直 FOV（度）：与 app.py soup3D.init(w, h, 75, ...) 一致。飞行页
+# exit/reload 恢复/重置基准——赛道编辑器拾取读同一全局，离开飞行不恢复会错位
+DEFAULT_PROJ_FOV = 75.0
+
+def apply_proj_fov(fov_deg: float) -> None:
+    """设置引擎垂直 FOV 并重建投影矩阵（钳位见 clamp_camera_fov）。
+
+    soup3D 无独立 set_fov API：改模块级 proj_fov 后调 resize（内部按当前
+    proj_fov 重算 gluPerspective 并同步 shader 投影队列）为正规途径。"""
+    soup3D.proj_fov = clamp_camera_fov(fov_deg)
+    soup3D.resize(soup3D.proj_width, soup3D.proj_height)
 
 
 def _glyph_cell(display_w: float, display_h: float) -> tuple:
@@ -129,17 +142,29 @@ class FlightScreen(Screen):
         params = getattr(app, "drone_params", None)
         self._osd_atlas = None      # (tex_id, w, h) | None（烘焙失败也置 None）
         self._osd_atlas_dirty = bool(getattr(params, "virtual_fc", False))
+        # 每机 FOV 应用（getattr 防御同上：单测 fake app 桩缺 drone_params
+        # 时保持引擎默认不动）。门投影（_render_marker）读运行时 proj_fov
+        # 全局，自动跟随无需改
+        if params is not None:
+            apply_proj_fov(getattr(params, "camera_fov_deg", DEFAULT_PROJ_FOV))
 
     def exit(self):
         self._teardown_scene()      # 离开飞行必须清理 GL 与物理资源
         self._release_covers()      # 封面纹理同属 GL 资源：FlightScreen 每次进入都新建实例，不释放会泄漏
         self._release_osd_atlas()   # OSD 图集同属 GL 资源，一并释放
+        # FOV 恢复引擎默认：proj_fov 是全局量，赛道编辑器拾取/其他 3D 页共用，
+        # 不恢复会把每机 FOV 泄漏到编辑器（点击错位）
+        apply_proj_fov(DEFAULT_PROJ_FOV)
 
     def reload(self):
         """窗口重建后重载：新 GL 上下文 → 封面纹理句柄全部失效，必须释放重载"""
         self._release_covers()
         self._release_osd_atlas()   # OSD 图集句柄随 GL 上下文一并失效
+        # FOV 重应用：窗口重建路径 soup3D.init 把 proj_fov 重置回 75，须按
+        # 每机 FOV 重设（防御同 enter——fake app 桩缺 drone_params 跳过）
         params = getattr(self.app, "drone_params", None)   # 防御同 enter
+        if params is not None:
+            apply_proj_fov(getattr(params, "camera_fov_deg", DEFAULT_PROJ_FOV))
         self._osd_atlas_dirty = bool(getattr(params, "virtual_fc", False))
         if self.stage == "flying" and self._scene is not None:
             self._teardown_scene()
