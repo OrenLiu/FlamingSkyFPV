@@ -104,10 +104,14 @@ class EditorSelectScreen(Screen):
                 if changed:
                     p["name"] = v
                 scenes = list_scenes("scene")
-                cur = p["scene"] or (scenes[0].dir.name if scenes else "")
+                # 下拉预览与列表项统一显示场景名（config.json 的 name），
+                # 不显示目录名——选中前后才不会跳变；高亮按目录名比对
+                sel_dir = p["scene"] or (scenes[0].dir.name if scenes else "")
+                cur = next((s.name for s in scenes if s.dir.name == sel_dir),
+                           "")
                 if imgui.begin_combo("场景", cur):
                     for s in scenes:
-                        if imgui.selectable(s.name, s.dir.name == cur)[0]:
+                        if imgui.selectable(s.name, s.dir.name == sel_dir)[0]:
                             p["scene"] = s.dir.name
                     imgui.end_combo()
             else:
