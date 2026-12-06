@@ -1,4 +1,5 @@
 """App：pygame 主循环 + Screen 状态机 + AppContext（设计文档第 3 节）"""
+import gc
 import logging
 import os
 import sys
@@ -29,10 +30,41 @@ from msp.server import VfcServer
 from screens.flight import FlightScreen   # _msp_state 的 isinstance 判定（app → screens 单向合法）
 from debug_frame_log import FrameLogger, frame_log_enabled  # 卡顿记录仪（FLAME_STUTTER_LOG 门控）
 import ui_scale   # UI 等比缩放（布局像素换算 u()、字号档 font_px、样式表缩放）
+from ttc_face import resolve_sc_font  # .ttc 集合简体字形面选取（防 JP 面日式字形混入）
 
 log = logging.getLogger(__name__)
 
-RESOLUTIONS = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]  # 设置页候选（全屏/固定窗口的逻辑分辨率；窗口化跟随窗口）
+# 设置页候选（全屏/固定窗口的逻辑分辨率；窗口化跟随窗口）：
+# 覆盖常见屏幕比例（16:9/16:10/21:9/32:9/3:2/4:3/5:4），尽量让每种屏幕都能
+# 选到铺满无黑边的等比分辨率；设置页还会动态补桌面原生尺寸（见 settings.py）
+RESOLUTIONS = [
+    # 16:9（最常见，置前）
+    (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160),
+    # 16:10
+    (1280, 800), (1440, 900), (1920, 1200), (2560, 1600),
+    # 21:9 / 32:9 带鱼屏
+    (2560, 1080), (3440, 1440), (3840, 1080), (5120, 1440),
+    # 3:2 / 4:3 / 5:4（笔记本与旧屏）
+    (1280, 854), (1440, 960), (1024, 768), (1280, 960), (1280, 1024),
+]
+# 常见屏幕比例（标签匹配容差 1%——1366×768 这类近似 16:9 面板归入 16:9；
+# 「21:9」带鱼屏实际物理比例是 64:27 与 43:18，营销名统一标 21:9）
+_ASPECTS = ((16 / 9, "16:9"), (16 / 10, "16:10"), (64 / 27, "21:9"),
+            (43 / 18, "21:9"), (21 / 9, "21:9"), (32 / 9, "32:9"),
+            (3 / 2, "3:2"), (4 / 3, "4:3"), (5 / 4, "5:4"))
+
+
+def aspect_label(w: int, h: int) -> str:
+    """分辨率 → 比例标签（设置页下拉用）；无匹配返回空串（调用方省略括注）"""
+    if not w or not h:
+        return ""
+    r = w / h
+    for ar, name in _ASPECTS:
+        if abs(r - ar) / ar < 0.01:
+            return name
+    return ""
+
+
 # 配置根/预设目录常量在 config_store 定义（app 与 screens 同源引用，防漂移）
 
 # 手柄自动拾取退避间隔（秒）：构造失败（init 异常/设备名未出现）后的重试
@@ -83,12 +115,64 @@ def load_cjk_font(size_px: int = 24):
     for path in _font_candidates():
         if os.path.exists(path):
             try:
+                # .ttc 集合先选出简体字形面（imgui 恒取第 0 面，而 Noto CJK
+                # ttc 第 0 面是 JP——直/真/骨等字渲染成日式写法）；选不出或
+                # 非 ttc 时原样返回
+                load_path = resolve_sc_font(path)
                 return io.fonts.add_font_from_file_ttf(
-                    path, size_px,
+                    load_path, size_px,
                     glyph_ranges=io.fonts.get_glyph_ranges_chinese_full())
             except Exception:
                 continue
     return None
+
+
+class _UiViewportPatch:
+    """imgui 集成层 render() 的视口/裁剪偏移补丁（作用域内生效）。
+
+    FixedPipelineRenderer.render 硬编码 glViewport(0, 0, w, h) 且 glScissor 按
+    整窗坐标换算（假定 UI 视口铺满窗口）。全屏缩放模式下 UI 与 3D 同 confined
+    在等比居中矩形内，视口原点有偏移 (ox, oy)（GL 左下原点），render 期间包一
+    层平移。只包 impl.render 调用，不污染引擎/画质包的 GL 调用。
+    """
+    def __init__(self, ox: int, oy: int):
+        self._off = (ox, oy)
+        self._saved = None
+
+    def _shifted(self, fn):
+        ox, oy = self._off
+        def shifted(x, y, *rest):
+            return fn(x + ox, y + oy, *rest)
+        return shifted
+
+    def __enter__(self):
+        import OpenGL.GL as GL
+        self._saved = (GL.glViewport, GL.glScissor)
+        GL.glViewport = self._shifted(GL.glViewport)
+        GL.glScissor = self._shifted(GL.glScissor)
+        return self
+
+    def __exit__(self, *exc):
+        import OpenGL.GL as GL
+        GL.glViewport, GL.glScissor = self._saved
+        return False
+
+
+class UiRenderer(PygameRenderer):
+    """pygame 集成层 + UI 视口偏移支持（全屏缩放模式）。
+
+    viewport_offset 为 UI 视口在窗口里的 GL 坐标（左下原点）偏移；(0,0)＝
+    铺满窗口，行为与基类逐字节一致（零开销直通）。"""
+    def __init__(self):
+        super().__init__()
+        self.viewport_offset = (0, 0)
+
+    def render(self, draw_data):
+        if self.viewport_offset == (0, 0):
+            return super().render(draw_data)
+        with _UiViewportPatch(*self.viewport_offset):
+            return super().render(draw_data)
+
 
 class App:
     """全局唯一应用对象：窗口、配置、输入、场景列表与当前 Screen"""
@@ -133,12 +217,11 @@ class App:
         # _open_window 自身不调（避免与 rebuild 路径双重调用，spec 5.7）
         self.reload_shader_preset()
         self._imgui_ctx = imgui.create_context()
-        self._impl = PygameRenderer()
+        self._impl = UiRenderer()
         # spike 结论：pygame 集成不初始化 display_size，new_frame 会断言崩溃
         # 窗口尺寸权威值：GL RESIZABLE 窗口的 pygame surface 尺寸不随真实拖拽
-        # 更新（恒为 set_mode 初始值），display_size 与字号档一律以本值为准，
-        # 由 VIDEORESIZE 事件实时维护（run() 事件分支）
-        self._display_size = pygame.display.get_surface().get_size()
+        # 更新（恒为 set_mode 初始值），display_size 与字号档一律以本值为准
+        # （_open_window 已按 UI 布局区同步；窗口化拖拽由 VIDEORESIZE 维护）
         imgui.get_io().display_size = self._display_size
         # UI 等比缩放：字号档按当前窗口高量化（720p→24px…，窗口化 resize 随
         # 档去抖重建）；样式基准快照捕获一次，run() 每帧按缩放重设
@@ -165,6 +248,7 @@ class App:
         # 参数/飞行遥测快照（GET 组读运行时状态），on_change 是 SET 写信号
         # （置脏标志 → 飞行帧首重建飞控参数，即时生效）
         self.msp_params_dirty = False   # MSP SET 写参数脏标志（FlightScreen 消费）
+        self._exiting = False           # 关窗确认（编辑器未保存改动）后的退出请求
         self.msp_server = VfcServer(make_identity_handlers(),
                                     state_provider=self._msp_state,
                                     on_change=self._msp_on_change)
@@ -211,6 +295,53 @@ class App:
         # restart_needed 重启生效）；tick 数字档变更由 run() 每帧读 settings
         # 即时生效。soup3D 引擎默认不限速，零改动
         self._set_swap_interval(1 if self.settings.fps_mode == "vsync" else 0)
+        # 权威 UI 尺寸同步（bug 修复：此前完全依赖 VIDEORESIZE 事件，而模式
+        # 切换时该事件不保证到达——窗口化 set_mode 不发、全屏发的是整窗尺寸，
+        # 切换后 io.display_size 滞留旧值 → UI 挤在左上角或铺到黑边上）
+        ux, uy, uw, uh = self._ui_region()
+        self._display_size = (int(uw), int(uh))
+        # 作废 soup3D 模块级缓存程序：RenderTarget.present 的上屏程序按进程
+        # 缓存（soup3D.target._present_program），上下文重建后是陈旧 id——
+        # glUseProgram 直接 GLError（用户实测：全屏内切分辨率即崩）。置 None
+        # 强制下次 present 在新上下文重编译（首开路径缓存本就是 None，无副作用）
+        import soup3D.target as _soup_target
+        _soup_target._present_program = None
+
+    def _ui_region(self):
+        """UI 布局区 (x, y, w, h)（窗口坐标，左上原点）：窗口化＝整窗；全屏
+        缩放＝等比居中矩形——UI 与 3D 同域，不上黑边。"""
+        if self._scale_rect is not None:
+            return self._scale_rect
+        w, h = pygame.display.get_surface().get_size()
+        return (0, 0, w, h)
+
+    def _ui_gl_offset(self):
+        """UI 视口的 GL 坐标（左下原点）偏移：全屏缩放＝矩形左下角；否则 0"""
+        if self._scale_rect is None:
+            return (0, 0)
+        rx, ry, rw, rh = self._scale_rect
+        win_h = pygame.display.get_surface().get_size()[1]
+        return (rx, win_h - ry - rh)
+
+    def ui_mouse_pos(self):
+        """当前鼠标位置（UI 坐标系）：全屏缩放模式下平移到等比矩形局部
+        坐标，与 imgui 布局/编辑器拾投影像素同域。轮询用；事件流由
+        _to_ui_mouse_event 平移。"""
+        x, y = pygame.mouse.get_pos()
+        if self._scale_rect is not None:
+            x -= self._scale_rect[0]
+            y -= self._scale_rect[1]
+        return (x, y)
+
+    def _to_ui_mouse_event(self, event):
+        """鼠标事件副本（pos 平移到 UI 坐标系）；非鼠标事件原样返回"""
+        if event.type not in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN,
+                              pygame.MOUSEBUTTONUP):
+            return event
+        rx, ry = self._scale_rect[0], self._scale_rect[1]
+        attrs = dict(event.__dict__)
+        attrs["pos"] = (attrs["pos"][0] - rx, attrs["pos"][1] - ry)
+        return pygame.event.Event(event.type, **attrs)
 
     def _scaled_frame_begin(self):
         """全屏缩放模式帧首（run() 每帧渲染分支前调用）：
@@ -226,13 +357,15 @@ class App:
         glViewport(0, 0, win_w, win_h)              # 清整窗（含黑边区）
         glClear(GL_COLOR_BUFFER_BIT)
         glClearColor(*clear)                        # 还原清屏色
-        glViewport(*self._scale_rect)               # 本帧绘制收窄到上屏矩形
+        # 本帧绘制收窄到上屏矩形（_scale_rect 为左上原点窗口坐标，GL 视口
+        # 是左下原点，y 需换算；黑边对称时数值相同，奇数边时差 1px）
+        rx, ry, rw, rh = self._scale_rect
+        glViewport(rx, win_h - ry - rh, rw, rh)
 
     def _scaled_frame_end(self):
-        """全屏缩放模式帧尾：视口恢复整窗。imgui 集成层按整窗 display_size
-        布局绘制 UI，若视口仍收窄在等比矩形会把整窗 UI 裁剪/挤压到矩形内。"""
-        win_w, win_h = pygame.display.get_surface().get_size()
-        glViewport(0, 0, win_w, win_h)
+        """全屏缩放模式帧尾：UI 视口与 3D 同矩形（UI 不上黑边）。视口偏移
+        交给 UiRenderer.render 平移（集成层 render() 硬编码原点 (0,0)）。"""
+        self._impl.viewport_offset = self._ui_gl_offset()
 
     @staticmethod
     def _set_swap_interval(interval: int) -> bool:
@@ -262,9 +395,33 @@ class App:
             log.info("rebuild window: mode=%s res=%s fps=%s",
                      self.settings.display_mode, self.settings.resolution,
                      self.settings.fps_mode)
+            # 旧 GL 上下文存活时先释放其资源（帧渲染器/缩放 RT/字体纹理）：
+            # set_mode((0,0)) 销毁上下文后这些 id 只是整数名，新上下文里
+            # soup3D.init/_scale_rt 从小整数重新分配极可能复用旧名，事后
+            # （reload_shader_preset/_reload_font 的释放路径）再删会误删
+            # 新上下文的活资源 → 画面崩坏。__del__/dispose 在旧上下文上
+            # 执行才是正确归属
+            self._dispose_frame_renderer()
+            self._scale_rt = None      # 旧 RT __del__ 立即触发（无其他引用）
+            self._scale_rect = None
+            old_font_tex = getattr(self._impl, "_font_texture", None)
+            if old_font_tex:
+                glDeleteTextures([old_font_tex])
+                self._impl._font_texture = None   # 防 _reload_font 二次删
+            # GC 隔离窗（上下文重建类崩坏的根治点）：循环引用的旧 GL 对象
+            # （引擎 Texture/ShaderProgram/RenderTarget 的 __del__ 会删 GL id）
+            # 不会在引用断开时立即死，而是等 GC 在任意时刻（常为新上下文
+            # 存活后的帧中）回收——届时 glDelete* 打在新上下文的小整数 id
+            # 上会误删活资源：FBO 变 incomplete → glClear 报 1286、字体纹
+            # 理被顶替 → 文字乱码、RT 失效 → 黑屏。两侧各满回收一次：
+            # 关窗前回收 → __del__ 在旧上下文上删除（归属正确）；关窗后
+            # 回收 → 无当前上下文，glDelete* 失败被引擎 __del__ 的
+            # try/except 吞掉（无害），绝无可能落进新上下文的 id 空间
+            gc.collect()
             # OPENGL 窗口 set_mode 同 flag 不改尺寸（pygame 2.6.1 实测）：
             # 先关窗销毁旧 GL 上下文，再按新尺寸/模式重开（__init__ 首开无需此步）
             pygame.display.set_mode((0, 0))
+            gc.collect()
             self._open_window()
             # 新 GL 上下文：预设 RT/程序属旧上下文必须重建（失败由回落链兜底）；
             # 置于 screen.reload() 之前，保证场景以新包表面类重载（spec 5.7）
@@ -319,7 +476,7 @@ class App:
         # pyimgui 绑定的 destroy 必须显式传 ctx 对象(无参恒抛 Context invalid)
         imgui.destroy_context(self._imgui_ctx)
         self._imgui_ctx = imgui.create_context()
-        self._impl = PygameRenderer()
+        self._impl = UiRenderer()
         # spike 结论同款坑：pygame 集成不初始化 display_size，重建后必须补设，
         # 否则下一帧 new_frame 断言 Invalid DisplaySize 崩溃。必须用 _display_size
         # 权威值——surface 尺寸不随真实拖拽更新，用它会把 io 拉回初始尺寸 → UI
@@ -444,10 +601,31 @@ class App:
         飞控参数即时生效）。飞行页不在场时标志滞留，进飞行页首帧生效"""
         self.msp_params_dirty = True
 
+    def request_exit(self) -> None:
+        """请求退出主循环：关窗确认框（编辑器未保存改动）「保存/不保存
+        退出」最终通路；下一帧事件段后的安全点 return"""
+        self._exiting = True
+
     # ---- 主循环 ----
-    def run(self, max_frames=None):
+    def run(self, max_frames=None, pak_path=None):
         from screens.main_menu import MainMenuScreen
-        self.switch(MainMenuScreen())
+        import os
+        if pak_path:
+            # 双击 .fspak 启动：首屏进安装确认（spec 2026-12-04 第 4 节）
+            from screens.pak_install import PakInstallScreen
+            self.switch(PakInstallScreen(pak_path))
+        elif os.environ.get("FLAME_EDITOR_PROJECT"):
+            # 编辑器冒烟入口（Task 17 正式保留）：直接进编辑器页（需本地已有该工程）
+            from project_store import load_project
+            from screens.track_editor import TrackEditorScreen
+            self.switch(TrackEditorScreen(
+                load_project(os.environ["FLAME_EDITOR_PROJECT"])))
+        elif os.environ.get("FLAME_EDITOR_SMOKE"):
+            # 选择页冒烟入口：进工程选择页
+            from screens.editor_project_select import EditorSelectScreen
+            self.switch(EditorSelectScreen())
+        else:
+            self.switch(MainMenuScreen())
         self._frames_left = max_frames
         while True:
             # 帧率控制：垂直同步/无限制不限速（vsync 由交换间隔阻塞在 GPU 侧限帧），
@@ -483,6 +661,11 @@ class App:
                 self._apply_pending_resized_font()
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
+                    # 关窗先问当前屏：有未保存改动的界面（编辑器）可拦截
+                    # （on_window_close 弹确认框），确认后走 request_exit
+                    hook = getattr(self.screen, "on_window_close", None)
+                    if callable(hook) and hook():
+                        continue
                     return
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_F3:
                     self.debug_overlay = not self.debug_overlay  # 全局热键，任意界面可用
@@ -491,11 +674,26 @@ class App:
                 if event.type == pygame.VIDEORESIZE:
                     # 不透传 pyimgui 集成层：其 VIDEORESIZE 分支会再 set_mode，
                     # 全屏切换的中间态尺寸可越界致 OverflowError；窗口尺寸与
-                    # 字体图集已由 rebuild_window 自管，这里只同步 display_size
-                    if event.w > 0 and event.h > 0:
-                        imgui.get_io().display_size = (event.w, event.h)
-                        self._display_size = (int(event.w), int(event.h))   # 权威值同步
-                        if self.settings.display_mode == "window":
+                    # 字体图集已由 rebuild_window 自管，这里只同步 display_size。
+                    # 仅窗口化处理：全屏/固定窗口的布局由 _open_window 一次
+                    # 定型（_display_size＝UI 布局区，可能小于整窗），若被切换
+                    # 中间态事件覆盖会回到旧 bug（UI 滞留错误尺寸/铺到黑边）
+                    if (event.w > 0 and event.h > 0
+                            and self.settings.display_mode == "window"):
+                        # 模式切换残留事件防御：全屏拆除时 SDL 会补发一条旧
+                        # 窗口尺寸的 VIDEORESIZE，到达时新窗口已建好——按其
+                        # 同步会把权威值拉回旧尺寸（UI 错乱）且污染 window_size
+                        # 记忆。surface 尺寸有「不随真实拖拽更新」的已知坑，
+                        # 用 get_window_size()（SDL 真实窗口尺寸）核对：真实
+                        # 拖拽/最大化事件必与之一致，陈旧事件不一致 → 丢弃。
+                        # API 异常（防御）→ 放行保持旧语义
+                        try:
+                            win_w, win_h = pygame.display.get_window_size()
+                        except Exception:
+                            win_w = win_h = 0
+                        if not win_w or (event.w, event.h) == (win_w, win_h):
+                            imgui.get_io().display_size = (event.w, event.h)
+                            self._display_size = (int(event.w), int(event.h))   # 权威值同步
                             # 拖拽/最大化: 引擎视口+投影跟随新窗口尺寸,
                             # window_size 实时记忆(退出 save_all 落盘),
                             # 字号档 pending 由帧边界去抖重建(烘焙~0.5s/次)
@@ -506,8 +704,17 @@ class App:
                             if px != self._font_px:
                                 self._pending_font_px = px
                     continue
+                # 全屏缩放模式：鼠标事件平移到 UI 坐标系（等比矩形局部坐标），
+                # 集成层与各 Screen 拿到的 pos 即 imgui 布局坐标；rel 是位移
+                # 量不受坐标系平移影响，原样保留
+                if self._scale_rect is not None:
+                    event = self._to_ui_mouse_event(event)
                 self._impl.process_event(event)
                 self.screen.handle_event(event)
+            if self._exiting:
+                # 确认框已同意退出（request_exit）：imgui 帧外安全返回，
+                # main.py 随后 save_all
+                return
             if self._flog: self._flog.mark("ev")
 
             self.poll_joysticks()

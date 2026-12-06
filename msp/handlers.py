@@ -130,6 +130,11 @@ MSP2_GET_TEXT = 0x3006
 # `feature: "OSD"`），与 MSP_OSD_CONFIG osdFlags 恒报 0x31（含
 # FEATURE_OSD 位）自洽；掩码不置位时 OSD 页在 Configurator 隐藏
 _FEATURES_MASK = (1 << 14) | (1 << 18)
+# FEATURE_AIRMODE = 1<<22（固件 4.5.1 config/feature.h ↔ Configurator
+# Features.js bit22 双证，2026-11-28 核对）：唯一可写功能位——地面站
+# Features 页永久 Airmode 开关，读写 virtual.airmode；物理消费见
+# physics/drone.py（锁存语义 core.c updateAirmodeState）
+_FEATURE_AIRMODE = 1 << 22
 
 # MSP_RX_CONFIG 只读参考值（固件 4.5.1 pg/rx.c pgResetFn_rxConfig 核对）：
 _RX_STICK_MIN = 1050     # mincheck（低位判定阈值 µs）
@@ -169,11 +174,13 @@ MODE_RANGE_SLOTS = 20
 # 一个条目，Task 37 用户实测 Modes 页因此缺 FLIP OVER AFTER CRASH 行；
 # 固件 msp_box.c serializeBoxNameFn 对每个名字含最后一个写 name+';'）。
 # 条目数与 BOXIDS 对齐；显示名参考固件 msp_box.c boxes 表
-_BOX_NAMES = b"ARM;ANGLE;HORIZON;FLIP OVER AFTER CRASH;"
+_BOX_NAMES = b"ARM;ANGLE;HORIZON;AIRMODE;FLIP OVER AFTER CRASH;"
 
 # BOXIDS：permanentId 表（plan 1 Task 10 已按固件 box_ids.h 核对：ARM=0/
-# ANGLE=1/HORIZON=2/FLIP_OVER_AFTER_CRASH=21，与 drone.py BOX_* 常量同源）
-_BOX_IDS = bytes([0, 1, 2, 21])
+# ANGLE=1/HORIZON=2/FLIP_OVER_AFTER_CRASH=21，与 drone.py BOX_* 常量同源；
+# AIRMODE=20 为 2026-11-28 核对补充——固件 4.5.1 fc/rc_modes.h BOXAIRMODE，
+# 与 FLIP=21 相邻互证一致，插位升序同源）
+_BOX_IDS = bytes([0, 1, 2, 20, 21])
 
 # _BOX_IDS 的 tuple 视图：bytes 成员判断（in bytes）对 0-255 域外 int 抛
 # ValueError（CPython 3.10 实测 -1/256 均抛「byte must be in range(0, 256)」），
@@ -780,6 +787,34 @@ def _noop(payload: bytes, state: "dict | None" = None) -> bytes:
     return b""
 
 
+def _features_payload(payload: bytes, state: "dict | None" = None) -> bytes:
+    """MSP_FEATURE_CONFIG(36)：u32 掩码 = 固有 RX_MSP(bit14)|OSD(bit18) |
+    AIRMODE(bit22，按 virtual.airmode)。Receiver Mode 下拉据固有位识别
+    「MSP RX Input」（空应答=全 0=None）；AIRMODE 位驱动 Features 页永久
+    Airmode 勾选框回显。无参数源 → 只报固有位（airmode 未知不冒充开）。"""
+    params = (state or {}).get("params")
+    airmode = (params is not None and params.virtual.airmode)
+    return struct.pack("<I",
+                       _FEATURES_MASK | (_FEATURE_AIRMODE if airmode else 0))
+
+
+def _set_feature_config(payload: bytes, state: "dict | None" = None) -> bytes:
+    """MSP_SET_FEATURE_CONFIG(37)：len≥4 消费 u32 掩码，唯一可写位 =
+    AIRMODE(bit22) → virtual.airmode（地面站 Features 页永久开关；真机
+    feature 配置整体替换语义下的可生效子集）。固有位 RX_MSP/OSD 为模拟器
+    器固有，写入忽略（不可关——SET_CF_SERIAL_CONFIG 同款诚实降级）；其余
+    固件功能位仿真无对应，忽略。"""
+    if state is None or len(payload) < 4:
+        return b""
+    params = state.get("params")
+    if params is None:
+        return b""
+    (mask,) = struct.unpack_from("<I", payload)
+    params.virtual.airmode = bool(mask & _FEATURE_AIRMODE)
+    _set_changed(state)
+    return b""
+
+
 def _set_rtc(payload: bytes, state: "dict | None" = None) -> bytes:
     """MSP_SET_RTC(246)（Task 49；Task 52 增走时锚点）：u32 unix 秒 + u16
     毫秒 → virtual.rtc_unix_s = secs + millis/1000（0=未设置）+ 同帧记
@@ -1106,12 +1141,14 @@ def make_identity_handlers() -> dict[int, Callable[..., bytes]]:
         # 250 MSP_EEPROM_WRITE：落盘当前预设（不置 changed）
         250: _eeprom_write,
         # ---- RX 配置组（Task 33，接收机识别） ----
-        # 36 MSP_FEATURE_CONFIG：u32 掩码 = RX_MSP(bit14)|OSD(bit18)——
-        # Receiver Mode 下拉据此识别「MSP RX Input」（空应答=全 0=None）
-        36: lambda _payload, _state=None: struct.pack("<I", _FEATURES_MASK),
-        # 37 MSP_SET_FEATURE_CONFIG：整体忽略（功能位恒值——接收链路/
-        # OSD 为模拟器固有，与 SET_CF_SERIAL_CONFIG 同款诚实降级）
-        37: _noop,
+        # 36 MSP_FEATURE_CONFIG：u32 掩码 = RX_MSP(bit14)|OSD(bit18)|
+        # AIRMODE(bit22，virtual.airmode)——Receiver Mode 下拉据此识别
+        # 「MSP RX Input」（空应答=全 0=None），AIRMODE 位驱动 Features 页
+        # 永久 Airmode 勾选框回显
+        36: _features_payload,
+        # 37 MSP_SET_FEATURE_CONFIG：唯一可写位 AIRMODE(bit22) →
+        # virtual.airmode；固有位/其余位忽略（诚实降级）
+        37: _set_feature_config,
         # 44 MSP_RX_CONFIG / 45 MSP_SET_RX_CONFIG：38B；fpvCamAngle ↔
         # 平铺 camera_angle_deg 真映射，其余参考值/忽略
         44: _rx_config_payload,

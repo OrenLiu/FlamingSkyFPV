@@ -5,6 +5,7 @@ snapshot_tune/sync_tune_to_ui 转入 virtual 域由地面站调整，转换语�
 单测覆盖）。保存一律落预设文件（save_preset），一期 store.save("drone")
 路径已退役。用户裁定（一期沿用）：PID 与 rate 三轴独立 + 全参数数值输入框
 （量级跨度大，滑条精度不足）。"""
+import dataclasses
 import logging
 
 import imgui
@@ -14,7 +15,8 @@ from config_store import (DRONES_DIR, DroneParams, PIDGains, RateParams,
                           TuneParams, VirtualFCParams, default_drone_params,
                           DEFAULT_PRESET_ID, copy_preset, delete_preset,
                           list_preset_ids, load_preset, save_preset,
-                          sanitize_preset_id, set_cells_auto, set_cells_manual)
+                          sanitize_preset_id, set_cells_auto, set_cells_manual,
+                          clamp_camera_fov)
 from physics.battery import CHEMS   # 真实电池模拟：化学体系标签/满电放空参考值
 from ui_scale import u
 
@@ -107,17 +109,18 @@ def _clone_params(src: DroneParams) -> DroneParams:
     p.__dict__.update(src.__dict__)
     p.pid = {k: PIDGains(**vars(g)) for k, g in src.pid.items()}
     p.rate = {k: RateParams(**vars(r)) for k, r in src.rate.items()}
-    # virtual 段深拷贝：tune 逐轴 dataclass 重建（同上手法）；mode_ranges
-    # 浅拷贝（条目按不可变约定使用）；osd 两字典浅拷贝（值为坐标/开关）
+    # virtual 段深拷贝：tune 逐轴 dataclass 重建（同上手法）；其余字段经
+    # dataclasses.replace 整体携带（mode_ranges 浅拷贝——条目按不可变约定
+    # 使用；osd 两字典浅拷贝——值为坐标/开关）。replace 根治手工字段清单
+    # 漂移：此前 rtc_unix_s/rtc_recv_unix/total_flights 被清单静默丢弃
+    # （参数页编辑保存清掉飞行次数/RTC），新字段默认自带
     vir = src.virtual
     t = TuneParams(**vars(vir.tune))
     t.rate = {k: RateParams(**vars(r)) for k, r in vir.tune.rate.items()}
     t.pid = {k: PIDGains(**vars(g)) for k, g in vir.tune.pid.items()}
-    p.virtual = VirtualFCParams(tune=t, mode_ranges=list(vir.mode_ranges),
-                                osd_layout=dict(vir.osd_layout),
-                                osd_enabled=dict(vir.osd_enabled),
-                                craft_name=vir.craft_name, cells=vir.cells,
-                                cells_auto=vir.cells_auto)
+    p.virtual = dataclasses.replace(
+        vir, tune=t, mode_ranges=list(vir.mode_ranges),
+        osd_layout=dict(vir.osd_layout), osd_enabled=dict(vir.osd_enabled))
     return p
 
 class DroneParamsScreen(Screen):
@@ -411,6 +414,7 @@ class DroneParamsScreen(Screen):
         cur = RATE_TYPES.index(p.rate_type) if p.rate_type in RATE_TYPES else 0
         imgui.push_id("Rate 类型")
         _, picked = imgui.combo("##类型", cur, RATE_TYPES)
+        imgui.same_line()   # combo 后光标已移到下一行，回退图标须拉回同行
         if _revert_icon(d.rate_type, RATE_TYPES[picked]):
             picked = RATE_TYPES.index(d.rate_type)
         imgui.pop_id()
@@ -451,6 +455,18 @@ class DroneParamsScreen(Screen):
                                default=d.tpa_percent)
         p.tpa_breakpoint = _input("TPA 断点", p.tpa_breakpoint, 0.05,
                                   default=d.tpa_breakpoint)
+        # Airmode 永久开关（用户 2026-12-03 裁定）：参数模式直接可编辑——零油门
+        # 保留姿态控制权限（drone.py update 状态机：油门过 25% 后锁存激活）。
+        # 写 virtual.airmode（与 MSP SET_FEATURE_CONFIG(37) 地面站 Features 页
+        # 同源同字段）；虚拟飞控模式写方在地面站，参数页不重复展示
+        imgui.push_id("Airmode")
+        _, p.virtual.airmode = imgui.checkbox("##开关", p.virtual.airmode)
+        imgui.same_line()   # 复选框后光标已移到下一行，回退图标须拉回同行
+        if _revert_icon(d.virtual.airmode, p.virtual.airmode):
+            p.virtual.airmode = d.virtual.airmode
+        imgui.pop_id()
+        imgui.same_line()
+        imgui.text("Airmode（零油门保留姿态控制）")
         imgui.separator()
 
         imgui.text("机体")
@@ -497,6 +513,7 @@ class DroneParamsScreen(Screen):
         db = d.battery
         imgui.push_id("真实电池模拟")
         _, b.sim_enabled = imgui.checkbox("##开关", b.sim_enabled)
+        imgui.same_line()   # 同 Airmode：回退图标拉回复选框同行
         if _revert_icon(db.sim_enabled, b.sim_enabled):
             b.sim_enabled = db.sim_enabled
         imgui.pop_id()
@@ -507,6 +524,7 @@ class DroneParamsScreen(Screen):
             cur = next((i for i, (k, _) in enumerate(choices) if k == b.chem), 0)
             imgui.push_id("电池类型")
             _, picked = imgui.combo("##类型", cur, [lab for _, lab in choices])
+            imgui.same_line()   # 同 Rate 类型：回退图标拉回 combo 同行
             if _revert_icon(db.chem, choices[picked][0]):
                 picked = next(i for i, (k, _) in enumerate(choices)
                               if k == db.chem)
@@ -552,6 +570,11 @@ class DroneParamsScreen(Screen):
         p.drag_k = _input("空气阻力", p.drag_k, 0.001, "%.3g", default=d.drag_k)
         p.camera_angle_deg = _input("摄像头角度 (°)", p.camera_angle_deg, 1.0,
                                     default=d.camera_angle_deg)
+        # 视野角度（垂直 FOV）：默认 75 = 引擎既有值；写回钳位 [30, 150]
+        # （飞行页应用端同款兜底，边界见 config_store.CAMERA_FOV_MIN/MAX）
+        p.camera_fov_deg = clamp_camera_fov(
+            _input("视野角度 (°)", p.camera_fov_deg, 1.0,
+                   default=d.camera_fov_deg))
 
     def _render_convert_modal(self):
         """「转换为虚拟飞控/参数模式」确认弹窗（有损动作：调参域易手，先确认；

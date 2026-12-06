@@ -14,6 +14,8 @@ class SceneInfo:
     model: str = ""
     cover: str = ""   # 封面图（可选，相对场景目录；仅展示用，缺失不判无效）
     scale: float = 1.0
+    # 出生点：bullet Z-up 世界坐标（米）。config.json 里写的是与模型同视角的
+    # Y-up 坐标（y 为高度，不含 scale），list_scenes 解析时按下式换算
     spawn: tuple = (0.0, 0.0, 2.0)
     sky: dict = field(default_factory=dict)   # 天空配置（解析后恒含四键，见 list_scenes）
     valid: bool = True
@@ -40,8 +42,11 @@ def list_scenes(scene_root: str = "scene") -> list:
             cover = data.get("cover")   # 可选装饰字段：类型不对仅影响显示
             info.cover = str(cover) if cover is not None else ""
             info.scale = float(data.get("scale", 1.0))
-            spawn = data.get("spawn", [0, 0, 2])
-            info.spawn = tuple(float(v) for v in spawn)
+            # 出生点：config 为 Y-up 世界米（y 为高度，与模型同视角、不含
+            # scale）→ bullet Z-up (x, -z, y)，与 world.py 的 OBJ 顶点换算同构
+            spawn = data.get("spawn", [0, 2, 0])
+            sx, sy, sz = (float(v) for v in spawn)
+            info.spawn = (sx, -sz, sy)
             # 天空配置：太阳参数同时驱动方向光与画面优先包的天空盒；panorama
             # 为场景目录内等距圆柱全景图（缺省程序生成默认天空）
             sky = data.get("sky", {})

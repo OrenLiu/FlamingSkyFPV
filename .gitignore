@@ -6,6 +6,10 @@ todo.md
 scene/*
 config/
 imgui.ini
+barrier/checkpoint/*
+barrier/generators/*
+barrier/models/*
+track/*
 
 # 环境文件
 .venv/
@@ -31,3 +35,7 @@ build/
 dist/
 *.spec
 flight_rec.jsonl
+project/
+
+# 图标
+icon.ico

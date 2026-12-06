@@ -11,7 +11,7 @@
 [![UI](https://img.shields.io/badge/UI-Dear%20ImGui-20B2AA)](https://github.com/ocornut/imgui)
 [![Window & Input](https://img.shields.io/badge/Window%20%26%20Input-pygame-6C5CE7)](https://www.pygame.org/)
 
-Open-source FPV drone simulator where everything is customizable: import your own scenes, tracks and obstacles; every parameter is open (Rate / PID / weight / KV / camera angle) — change it and fly.
+Open-source FPV drone simulator where everything is customizable: import your own scenes, tracks and obstacles; every parameter is open (Rate / PID / weight / KV / camera angle / FOV) — change it and fly.
 
 *The interface is currently Chinese-only. On-screen labels are given below in English, with the original Chinese in parentheses.*
 
@@ -74,7 +74,20 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
 ### Features
 
 - **Custom scenes**: scenes, tracks and obstacles are scene units organized as folders — drop one into `scene/` and restart the program, and it shows up in the flight list.
-- **Every parameter is open**: Rate, PID, TPA, camera angle, weight, motor KV, battery, air drag and more are all adjustable, and take effect as soon as you save. Multiple drone presets can be created, copied, renamed, deleted and switched at any time.
+- **Resource packs (.fspak)**（扩展包）: bundle scenes/tracks/gates/shader packs/projects as a
+  zip with the `.fspak` suffix; after binding the file association in
+  Settings, double-click to install. Packs containing program files
+  (Python/shaders/scripts) require a trust confirmation before install;
+  packs that try to overwrite the program itself or settings are rejected
+  outright.
+- **Race track mode**（竞速赛道模式）: Load tracks from `track/` (barrier
+  models + directional checkpoints), set lap count and start the race —
+  three count-down beeps plus a randomized final beep, false-start penalty;
+  cross checkpoints in order (on-screen marker for the next gate: green
+  circle when approaching from the correct side, red cross when reversed),
+  with total and per-lap times shown at the finish.
+  See `docs/specs/2026-11-29-race-mode-design.md` for the track / barrier / checkpoint file formats.
+- **Every parameter is open**: Rate, PID, TPA, camera angle, FOV, weight, motor KV, battery, air drag and more are all adjustable, and take effect as soon as you save. Multiple drone presets can be created, copied, renamed, deleted and switched at any time.
 - **Two ways to tune**: in "Parameter Mode"（参数模式）you tune directly in the app; in "Virtual FC Mode"（虚拟飞控模式）Rate / PID / TPA are handed over to the Betaflight ground station and take effect as soon as you save.
 - **Realistic battery simulation**: voltage sag and capacity drain are modeled from battery chemistry, cell count, capacity and C-rating, with OSD warnings when the voltage gets low.
 - **Betaflight-style OSD**: Virtual FC Mode displays an OSD on the MAX7456 character grid; which elements are shown and where are edited in the ground station.
@@ -87,6 +100,7 @@ FlamingSkyFPV is an open-source FPV drone simulator built around one idea: every
 | Menu | Description |
 | --- | --- |
 | Start Flying（开始飞行） | Pick a scene and fly. Freestyle is available now; racing is planned for a later release |
+| Track Editor（赛道编辑） | Open the track editor and build tracks in a what-you-see-is-what-you-get view (see "Track Editor" below) |
 | Settings（设置） | Display mode (Fullscreen / Fixed-size Window / Windowed), resolution, frame-rate limit, graphics preset |
 | Drone Parameters（无人机参数） | Manage drone presets, adjust flight parameters, connect a ground station |
 | RC Channel Setup（遥控通道设置） | Configure the channels of your radio / gamepad, or start the setup wizard |
@@ -110,7 +124,7 @@ The "Drone Parameters" page manages all drone presets as a list: click a row to 
 | Rate | Rate type: `betaflight_actual` (Betaflight Actual Rates) or `linear` (linear, with an extra "max deg/s at full stick" field); RC Rate, Super Rate and Expo for roll, pitch and yaw independently |
 | PID | P, I and D for each axis, on the Betaflight scale |
 | TPA | Attenuation percentage and breakpoint |
-| Frame | Weight, motor KV, thrust-to-weight ratio, air drag, camera angle |
+| Frame | Weight, motor KV, thrust-to-weight ratio, air drag, camera angle, FOV |
 | Battery | With "Realistic Battery Simulation"（真实电池模拟）on: chemistry (LiPo / LiHV / Li-ion), cell count, capacity, C-rating, and the warning / minimum / maximum cell voltage; with it off, the battery voltage is set directly |
 
 Every drone has two tuning modes, switched at the bottom of the edit view:
@@ -156,7 +170,7 @@ Example `config.json`:
   "model": "map.obj",
   "cover": "cover.png",
   "scale": 1.0,
-  "spawn": [0, 0, 2],
+  "spawn": [0, 2, 0],
   "sky": { "sun_yaw": 120, "sun_pitch": -30, "sun_color": [1.0, 0.6, 0.2] }
 }
 ```
@@ -167,12 +181,22 @@ Example `config.json`:
 | `model` | Yes | File name of the OBJ model inside the scene folder; used for both rendering and collision |
 | `cover` | No | Cover image file name, relative to the scene folder |
 | `scale` | No | Model scale factor, default `1.0` |
-| `spawn` | No | Spawn point `[x, y, z]` in meters, default `[0, 0, 2]` |
+| `spawn` | No | Spawn point `[x, y, z]` in meters, **y is up** (same perspective as the model; world coordinates, `scale` not applied), default `[0, 2, 0]` |
 | `sky` | No | `sun_yaw` and `sun_pitch` set the sun angles in degrees (default `30` and `-60`); `sun_color` is the sun color `[r, g, b]`; `panorama` is the file name of an equirectangular panorama inside the scene folder, used as the skybox by the "Quality First" preset (a procedural sky is generated when omitted) |
 | `sun_toward` | No | Top-level shorthand: sun direction `[yaw, pitch]` in degrees, equivalent to `sun_yaw` + `sun_pitch` in `sky`; an explicit `sky` entry wins |
 | `sun_color`, `ambient` | No | Top-level shorthand: sun color and ambient light color `[r, g, b]`, default `[0.8, 0.8, 0.75]` and `[0.45, 0.45, 0.45]` |
 
 Only OBJ + MTL models are supported at the moment. Scenes with an invalid `config.json` or a missing model file are marked "invalid"（无效）and skipped rather than disappearing from the list. See "Data Directory" below for where scenes are stored.
+
+### Track Editor
+
+Enter "Track Editor"（赛道编辑）from the main menu to build tracks in a what-you-see-is-what-you-get 3D view.
+
+- **Projects vs. tracks**: edits are saved to `project/{project id}/config.json` (keeping editing info such as generator groups and reference images), while "Export as Track"（导出为赛道）produces a `track/{track id}/` folder for Race mode — after export, generator output and base models all become plain obstacle models.
+- **3D editing**: scroll to dolly / middle-drag to orbit / Shift+middle-drag to pan; left-click to pick, drag a box to select; `g/r/s` switch the move/rotate/scale gizmos (hold `Ctrl` for stepped precise adjustments); `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo; `Ctrl+A` / `Ctrl+Shift+A` select all/none; `Ctrl+C` / `Ctrl+V` copy/paste; `Delete` deletes.
+- **Checkpoints**: managed in crossing order in the left panel (reorder with ▲▼); the 3D view can switch between number and heading-arrow annotations.
+- **Generators**: `barrier/generators/{id}/` (a `config.json` parameter definition + a `gen.py` script whose `generate(params)` returns models/checkpoint entries with the same schema as track files) batch-produce combos such as multi-gate chains; tweak the parameters and regenerate the whole group.
+- **Reference images**: add a base image from the toolbar, tiled on the ground to help with layout; adjust its opacity and "always on top / occludable"（最上层/可遮挡）mode.
 
 ### Graphics Presets and Shader Packs
 
@@ -195,6 +219,9 @@ Settings, drone presets, radio configuration, scenes, home-made shader packs and
 | `config/rc.json` | Radio channel configuration |
 | `config/drones/` | Drone presets |
 | `scene/` | Scenes |
+| `track/` | Racing tracks (produced by the track editor's "Export as Track" command, or added manually) |
+| `project/` | Track editor projects: the editable track plus project assets; exporting produces a `track/` |
+| `barrier/` | Shared library of barrier models, checkpoints and generators, referenced by tracks and projects |
 | `shader_packs/` | Home-made shader packs |
 | `logs/` | Run logs, one file per launch |
 

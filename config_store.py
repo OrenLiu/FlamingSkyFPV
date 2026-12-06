@@ -120,6 +120,12 @@ class VirtualFCParams:
     # （flight.py _track_flight_stats）。持久化走预设保存既有机制。
     # additive 字段：旧预设缺键补默认 0，不升 schema
     total_flights: int = 0
+    # Airmode 永久启用（FEATURE_AIRMODE 镜像，MSP_SET_FEATURE_CONFIG 写入）：
+    # True = 恒开（真机 Features 页 airmode）；False = 由 BOXAIRMODE(20)
+    # 开关通道控制（地面站 Modes 页配区间）。物理消费见 drone.py（锁存语义
+    # core.c updateAirmodeState）。additive 字段：旧预设缺键补默认 False
+    # （不升 schema，cells_auto/rtc_unix_s 先例）
+    airmode: bool = False
 
 def detect_cell_count(voltage_v: float) -> int:
     """按电池总电压自动识别电芯节数：int(V/4.30)+1 钳 [1,8]。
@@ -135,6 +141,20 @@ def detect_cell_count(voltage_v: float) -> int:
     if not math.isfinite(voltage_v):
         return 1
     return min(8, max(1, int(voltage_v / 4.30) + 1))
+
+# 每机视野角度（垂直 FOV，度）钳位边界：下限 30 防窄角失向、上限 150 防超广角
+# 近裁剪面失真（gluPerspective 180° 时 tan 发散）。UI 编辑与应用端（飞行页
+# 设置引擎 proj_fov）共用，旧档手改 JSON 越界值由应用端兜底
+CAMERA_FOV_MIN = 30.0
+CAMERA_FOV_MAX = 150.0
+
+def clamp_camera_fov(fov_deg: float) -> float:
+    """视野角度钳位 [CAMERA_FOV_MIN, CAMERA_FOV_MAX]。非有限值（NaN/
+    Infinity，外部编辑可入）返回默认 75——与 detect_cell_count 同款防御，
+    避免应用端直传引擎产生发散投影"""
+    if not math.isfinite(fov_deg):
+        return 75.0
+    return min(CAMERA_FOV_MAX, max(CAMERA_FOV_MIN, float(fov_deg)))
 
 @dataclass
 class BatteryParams:
@@ -170,6 +190,11 @@ class DroneParams:
     motor_kv: int = 1750              # 电机 KV
     thrust_ratio: float = 7.0         # 推重比（默认 kv/250，可覆盖）
     camera_angle_deg: float = 20.0    # 摄像头仰角
+    # 视野角度（垂直 FOV，度）。默认 75 = 引擎 soup3D.init 既有值（保持行为
+    # 不变）。additive 字段：旧档缺失键加载补此默认，不升 schema
+    # （battery_voltage 先例）。飞行页 enter 应用 / exit 恢复，钳位见
+    # clamp_camera_fov
+    camera_fov_deg: float = 75.0
     rate_type: str = "betaflight_actual"  # "betaflight_actual" | "linear"
     # rate 曲线三轴独立（用户裁定）：横滚/俯仰/偏航各自可调
     rate: dict = field(default_factory=_default_rate)

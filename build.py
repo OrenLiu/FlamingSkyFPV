@@ -35,6 +35,31 @@ APP_NAME = "FlamingSkyFPV"
 #   静态导入方,不声明就不进包(打包版「画面优先」ModuleNotFoundError → 回落性能优先)
 COLLECT_SUBMODULES = ("shaderpacks",)
 
+# 程序图标(gitignore 的本地资源,缺失时构建照常、仅不带自定义图标)
+ICON = os.path.join(REPO, "icon.ico")
+
+
+def _icon_args(sys_platform, nt):
+    """--icon 参数:icon.ico 作为可执行文件/应用包图标。
+
+    PyInstaller 图标仅 Windows/macOS 有效(Linux ELF 无内嵌图标机制,传了也只
+    得到一句告警;桌面图标走 .desktop 文件,不在打包脚本职责内)。Windows 直接
+    吃 .ico;macOS 要转 .icns——PyInstaller 靠 Pillow 转换,缺 Pillow 时跳过并
+    告警,别让可选的图标变成 mac 构建的硬依赖。
+    """
+    if not os.path.isfile(ICON):
+        return []
+    if nt:
+        return ["--icon", ICON]
+    if sys_platform == "darwin":
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            print("警告: 未安装 Pillow,无法把 icon.ico 转为 icns,本次构建不带程序图标")
+            return []
+        return ["--icon", ICON]
+    return []
+
 def _ensure_pyinstaller() -> None:
     """PyInstaller 缺失时自动经 pip 安装(构建环境自举)"""
     try:
@@ -56,8 +81,9 @@ def _collect_scene_datas() -> list:
                 datas.append((src, os.path.join("seed", "scenes", name)))
     return datas
 
-def build_command(datas, console=False):
-    """组装 PyInstaller 命令行(纯函数:不写盘、不起进程;datas=[(src, dst)])"""
+def build_command(datas, console=False, sys_platform=sys.platform, nt=os.name == "nt"):
+    """组装 PyInstaller 命令行(纯函数:不写盘、不起进程;datas=[(src, dst)]);
+    sys_platform/nt 仅测试注入用,按平台决定 --icon(见 _icon_args)"""
     sep = os.pathsep  # add-data 分隔符:POSIX 为 ":" Windows 为 ";"
     cmd = [
         sys.executable, "-m", "PyInstaller",
@@ -67,6 +93,7 @@ def build_command(datas, console=False):
         "--console" if console else "--windowed",
         "main.py",  # 入口脚本(PyInstaller 必需位置参数)
     ]
+    cmd += _icon_args(sys_platform, nt)
     for pkg in COLLECT_SUBMODULES:
         cmd += ["--collect-submodules", pkg]
     for src, dst in datas:

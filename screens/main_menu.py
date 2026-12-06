@@ -30,6 +30,9 @@ class MainMenuScreen(Screen):
         if imgui.button("开始飞行", u(220), u(50)):
             from .flight import FlightScreen   # 延迟导入避免循环依赖
             self.app.switch(FlightScreen())
+        if imgui.button("赛道编辑", u(220), u(50)):
+            from .editor_project_select import EditorSelectScreen
+            self.app.switch(EditorSelectScreen())
         if imgui.button("设置", u(220), u(50)):
             from .settings import SettingsScreen
             self.app.switch(SettingsScreen())
